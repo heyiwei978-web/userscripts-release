@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         华医网学习助手
 // @namespace    local.huayi.learning
-// @version      0.14.1
+// @version      0.14.2
 // @description  华医网课程播放进度、剩余时长、待学课程定位及人工确认的评价和课程导航辅助。不代答考核或修改学时。
 // @match        https://xxzpx.91huayi.com/*
 // @grant        none
@@ -20,8 +20,8 @@
         panel.appendChild(e);
         return e;
     }
-    add('strong', '华医网学习助手 V0.14.1');
-    const versionNote = add('small', '学习辅助测试版 · 0.14.1');
+    add('strong', '华医网学习助手 V0.14.2');
+    const versionNote = add('small', '学习辅助测试版 · 0.14.2');
     versionNote.style.cssText = 'display:block;color:#52657a;margin:4px 0;';
     const status = add('p', '等待播放器');
     const progress = add('p');
@@ -150,20 +150,41 @@
         selectRate.disabled = !autoRate.checked;
         const video = courseVideo();
         if (video) sessions.delete(video);
-        syncRate(promptText());
+        syncRate(promptText(), true, true);
     });
     selectRate.addEventListener('change', () => {
         const rate = Number(selectRate.value);
         if (!speeds.includes(rate) || rate === preferred) return;
         preferred = rate;
         savePreference('rate', String(rate));
-        syncRate(promptText());
+        syncRate(promptText(), true, true);
     });
     const rateStatus = add('p');
-    speedInfo.before(rateStatus);
+    const applyRate = add('button', '应用当前倍速');
+    applyRate.type = 'button';
+    applyRate.style.cssText = speedLocate.style.cssText;
+    applyRate.addEventListener('click', event => {
+        if (event.isTrusted) syncRate(promptText(), true, true);
+    });
+    speedInfo.before(rateStatus, applyRate);
     const sessions = new WeakMap();
     document.addEventListener('emptied', event => sessions.delete(event.target), true);
-    document.addEventListener('loadedmetadata', () => syncRate(promptText()), true);
+    // Wait for playback to advance before the first automatic write.
+    // Rebuffering, resuming and ratechange must not reapply a rejected rate.
+    function started(video) {
+        const ranges = video.played;
+        for (let i = 0; i < ranges.length; i++) {
+            if (ranges.end(i) - ranges.start(i) >= 0.3) return true;
+        }
+        return false;
+    }
+    document.addEventListener('timeupdate', event => {
+        const video = event.target;
+        if (video instanceof HTMLVideoElement && !sessions.has(video) &&
+            autoRate.checked && !video.paused && started(video) && video === courseVideo()) {
+            syncRate(promptText());
+        }
+    }, true);
 
     function courseVideo() {
         const controls = document.querySelector('.bplayer-control-wrap');
@@ -222,8 +243,9 @@
         if (event.target === courseVideo()) syncRate(promptText(), false);
     }, true);
 
-    function syncRate(prompt, apply = true) {
+    function syncRate(prompt, apply = true, manual = false) {
         const video = courseVideo();
+        applyRate.disabled = true;
         if (!video || video.readyState < 1 || prompt || document.hidden) {
             rateStatus.textContent = '倍速：等待可用视频';
             return;
@@ -238,7 +260,13 @@
         }
         const source = video.srcObject || video.currentSrc;
         let session = sessions.get(video);
-        if (apply && (!session || session.source !== source || session.rate !== preferred)) {
+        const same = session && session.source === source && session.rate === preferred;
+        applyRate.disabled = video.playbackRate === preferred || Boolean(same && session.refused);
+        if (!manual && (!session || session.source !== source) && (video.paused || !started(video))) {
+            showRate(video, '（等待开始播放后应用偏好）');
+            return;
+        }
+        if (apply && (!same || (manual && !applyRate.disabled))) {
             session = {source, rate:preferred, refused:false};
             sessions.set(video, session);
             try {
@@ -249,8 +277,9 @@
                 }, () => session.refused = true);
             } catch { session.refused = true; }
         }
+        applyRate.disabled = video.playbackRate === preferred || Boolean(session?.refused);
         showRate(video, session?.refused ? '（播放器受限或不支持）' :
-            video.playbackRate !== preferred ? '（未达到偏好，不强制调整）' : '');
+            video.playbackRate !== preferred ? '（未达到偏好，可手动应用。若仍回到原速，请遵循平台设置）' : '');
     }
     const nativeRates = ['0.5x', '1x', '1.25x', '1.5x', '2x', '0.5倍', '1倍', '1.25倍', '1.5倍', '2倍'];
     function nativeSpeed() {
@@ -284,7 +313,7 @@
         speedLocate.disabled = Boolean(prompt) || !target;
         speedLocate.style.opacity = speedLocate.disabled ? '0.5' : '1';
         if (!target || prompt) delete speedInfo.dataset.located;
-        speedInfo.textContent = target ? (speedInfo.dataset.located ? '已定位原生倍速入口，请在播放器中选择。' : '倍速：检测到可见原生入口（' + target.textContent.trim() + '）') : '倍速：未发现可见入口；请将鼠标移到控制栏确认。';
+        speedInfo.textContent = target ? (speedInfo.dataset.located ? '已定位原生倍速入口，请在播放器中选择。' : '倍速：检测到可见原生入口（' + target.textContent.trim() + '）') : '未发现原生倍速入口，以上方实际速度为准。';
     }
     function promptText() {
         const phrases = [
