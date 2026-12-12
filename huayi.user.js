@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         华医网学习助手
 // @namespace    local.huayi.learning
-// @version      0.14.6
+// @version      0.14.7
 // @description  华医网课程播放进度、剩余时长、待学课程定位及人工确认的评价和课程导航辅助。不代答考核或修改学时。
 // @match        https://xxzpx.91huayi.com/*
 // @grant        none
@@ -20,8 +20,8 @@
         panel.appendChild(e);
         return e;
     }
-    add('strong', '华医网学习助手 V0.14.6');
-    const versionNote = add('small', '学习辅助测试版 · 0.14.6');
+    add('strong', '华医网学习助手 V0.14.7');
+    const versionNote = add('small', '学习辅助测试版 · 0.14.7');
     versionNote.style.cssText = 'display:block;color:#52657a;margin:4px 0;';
     const status = add('p', '等待播放器');
     const progress = add('p');
@@ -65,6 +65,16 @@
         ratingsBox.appendChild(line);
         return input;
     });
+    const allStars = document.createElement('button');
+    allStars.type = 'button';
+    allStars.textContent = '一键全选五星';
+    allStars.style.cssText = 'width:100%;padding:8px;';
+    allStars.addEventListener('click', event => {
+        if (!event.isTrusted || document.hidden || ratingBusy || submitPending || promptText() !== '评价') return;
+        ratingInputs.forEach(input => { input.value = '5'; });
+        clearPrepared();
+    });
+    ratingsBox.appendChild(allStars);
     const fillRating = document.createElement('button');
     fillRating.type = 'button';
     fillRating.textContent = '应用评分并提交';
@@ -78,6 +88,25 @@
     const ratingMessage = document.createElement('p');
     ratingsBox.appendChild(ratingMessage);
     document.body.appendChild(panel);
+    // Use a non-modal top-layer panel without altering the site's backdrop.
+    // A native modal makes all outside nodes inert, including other popovers.
+    panel.style.zIndex = '2147483647';
+    panel.style.pointerEvents = 'auto';
+    panel.style.margin = '0';
+    panel.style.left = panel.style.bottom = 'auto';
+    panel.style.height = 'fit-content';
+    function positionPanel() {
+        const modal = Array.from(document.querySelectorAll('dialog[open]'))
+            .reverse().find(el => el.matches(':modal') && visible(el));
+        const host = modal || document.body;
+        if (panel.parentElement !== host) host.appendChild(panel);
+        if (typeof panel.showPopover === 'function' && !panel.matches(':popover-open')) {
+            panel.setAttribute('popover', 'manual');
+            try { panel.showPopover(); }
+            catch { panel.removeAttribute('popover'); }
+        }
+    }
+    positionPanel();
     function seconds(s) {
         const a = s.split(':');
         if (a.length < 2 || a.length > 3) return NaN;
@@ -431,11 +460,11 @@
         const time = controls && readTimes(controls.textContent);
         if (!time) return;
         if (!autoRate.checked) {
-            clockRequest = null;
+            menuAttempt = clockRequest = null;
             rateStatus.textContent = '自动倍速已关闭';
             return;
         }
-        if (pausedOnly) {
+        if (pausedOnly && !manual) {
             if (clockWatch?.controls !== controls || clockWatch.steps < 2) {
                 rateStatus.textContent = '仅找到暂停节点，正在核对课程进度';
                 return;
@@ -446,9 +475,9 @@
             const player = window.player;
             const container = player?.getContainer?.() || player?.el?.();
             if (!container?.contains(controls) || container === document.body ||
-                container === document.documentElement) return;
+                container === document.documentElement) return useSpeedMenu(controls, time, manual);
             const write = publicWriter(player, preferred);
-            if (!write) return;
+            if (!write) return useSpeedMenu(controls, time, manual);
             applyRate.disabled = false;
             if (manual || !clockRequest || clockRequest.player !== player ||
                 clockRequest.controls !== controls || clockRequest.end !== time.end ||
@@ -518,7 +547,7 @@
             if (!video && !document.hidden && !prompt && apply) syncClockPlayer(manual);
             return;
         }
-        clockRequest = null;
+        menuAttempt = clockRequest = null;
         if (!autoRate.checked) {
             showRate(video, '（自动倍速已关闭，保留当前速度）');
             return;
@@ -554,7 +583,76 @@
         showRate(video, session?.refused ? '（播放器受限或不支持）' :
             video.playbackRate !== preferred ? '（未达到偏好，可手动应用。若仍回到原速，请遵循平台设置）' : '');
     }
-    const nativeRates = ['0.5x', '1x', '1.25x', '1.5x', '2x', '0.5倍', '1倍', '1.25倍', '1.5倍', '2倍'];
+    const ratePattern = /^(\d+(?:\.\d+)?)\s*(?:[x×]|倍速?)$/i;
+    let menuAttempt;
+    function menuOptions(controls, trigger) {
+        const choices = [];
+        const group = trigger.closest('[class*="speed"],[class*="playback-rate"]');
+        for (const el of controls.querySelectorAll('li,button,a,div,span,[role=option],[role=menuitem]')) {
+            // CSS :hover cannot be set by dispatching synthetic events.
+            // Only consider collapsed items belonging to this speed control.
+            const listed = group && group.contains(el) && el.closest('li,[role=option],[role=menuitem]');
+            if (el === trigger || el.childElementCount || (!visible(el) && !listed) ||
+                el.closest(':disabled,[aria-disabled=true],.disabled,[inert]')) continue;
+            const match = el.textContent.trim().match(ratePattern);
+            if (!match || (!el.closest('li,[role=option],[role=menuitem],[class*="speed"],[class*="rate"]') &&
+                !el.matches('button,a'))) continue;
+            const rate = Number(match[1]);
+            if (rate >= 1 && rate <= preferred) choices.push({el, rate});
+        }
+        return choices.sort((a,b) => b.rate - a.rate);
+    }
+    function useSpeedMenu(controls, time, manual) {
+        if (time.now >= time.end || (!manual && (!clockWatch || clockWatch.steps < 2))) return;
+        const previous = menuAttempt;
+        const same = previous && previous.controls === controls && previous.end === time.end &&
+            previous.preferred === preferred && time.now >= previous.pos;
+        if (same) previous.pos = time.now;
+        const trigger = nativeSpeed();
+        if (same && previous.selected && !manual) {
+            applyRate.disabled = false;
+            rateStatus.textContent = previous.message;
+            return;
+        }
+        if (!trigger || trigger.closest(':disabled,[aria-disabled=true],.disabled,[inert]')) return;
+        applyRate.disabled = false;
+        if (same && previous.busy) return;
+        const attempt = same && !manual ? previous :
+            (menuAttempt = {controls, end:time.end, preferred, pos:time.now});
+        function choose() {
+            if (menuAttempt !== attempt || preferred !== attempt.preferred || !autoRate.checked ||
+                document.hidden || !controls.isConnected || promptText() || courseVideo()) return false;
+            const current = readTimes(controls.textContent);
+            if (!current || current.end !== attempt.end || current.now < attempt.pos ||
+                current.now >= current.end || !trigger.isConnected || attempt.selected) return false;
+            const options = menuOptions(controls, trigger);
+            const best = options[0];
+            if (!best || (best.rate === 1 && preferred > 1) || options[1]?.rate === best.rate) return false;
+            attempt.selected = true;
+            attempt.message = '已请求原生 ' + best.rate + '×' +
+                (best.rate < preferred ? '（未提供 ' + preferred + '×）' : '') + '，请核对进度估算';
+            best.el.click();
+            rateStatus.textContent = attempt.message;
+            clockSample = null;
+            return true;
+        }
+        if (choose()) return;
+        rateStatus.textContent = '请将鼠标移到播放器“倍速”上展开选项';
+        if (attempt.opened || trigger.textContent.trim() !== '倍速') return;
+        attempt.opened = attempt.busy = true;
+        trigger.dispatchEvent(new MouseEvent('mouseover', {bubbles:true}));
+        for (let el = trigger; el && el !== controls; el = el.parentElement) {
+            el.dispatchEvent(new MouseEvent('mouseenter'));
+        }
+        setTimeout(() => {
+            attempt.busy = false;
+            if (!choose() && manual && menuAttempt === attempt && trigger.isConnected &&
+                !document.hidden && autoRate.checked && !promptText() && !courseVideo()) {
+                trigger.click();
+            }
+        }, 150);
+    }
+
     function nativeSpeed() {
         const player = document.querySelector('.bplayer-control-wrap');
         if (!player) return null;
@@ -562,7 +660,7 @@
         const candidates = nodes.filter(e => {
             if (e.childElementCount || !visible(e)) return false;
             const t = e.textContent.trim().toLowerCase();
-            return t === '倍速' || nativeRates.includes(t);
+            return t === '倍速' || ratePattern.test(t);
         });
         return candidates.find(e => e.textContent.trim() === '倍速') || candidates.find(e => e.matches('button, a, [role=button]')) || candidates[0] || null;
     }
@@ -834,6 +932,7 @@
     let lastFinished = false;
     const originalTitle = document.title;
     function update() {
+        positionPanel();
         const player = document.querySelector('.bplayer-control-wrap');
         const time = player && readTimes(player.textContent);
         const rows = pending();
@@ -865,7 +964,7 @@
         progress.textContent = time.current + ' / ' + time.total + ' (' + percent.toFixed(1) + '%)';
         bar.value = percent;
         remaining.textContent = '剩余时长：' + format(time.end - time.now);
-        note.textContent = prompt === '评价' ? '请按实际学习体验选择四项评分，确认后填写；无法自动核实时，可核对原网页星级后提交。' : prompt === '作业' ? '请在原网页处理课后作业；按平台要求完成后再继续。' : finished ? '视频到达末尾。请确认学时、评价和作业状态，再选择下一节。' : '';
+        note.textContent = prompt === '评价' ? '可逐项选择或一键填五星，确认后再提交。' : prompt === '作业' ? '请在原网页处理课后作业；按平台要求完成后再继续。' : finished ? '视频到达末尾。请确认学时、评价和作业状态，再选择下一节。' : '';
         if (!finished) action.textContent = '';
     }
     setInterval(update, 1000);
