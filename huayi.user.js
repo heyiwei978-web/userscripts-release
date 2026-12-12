@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         华医网学习助手
 // @namespace    local.huayi.learning
-// @version      0.13.1
+// @version      0.14.0
 // @description  华医网课程播放进度、剩余时长、待学课程定位及人工确认的评价和课程导航辅助。不代答考核或修改学时。
 // @match        https://xxzpx.91huayi.com/*
 // @grant        none
@@ -20,8 +20,8 @@
         panel.appendChild(e);
         return e;
     }
-    add('strong', '华医网学习助手 V0.13.1');
-    const versionNote = add('small', '版本更新检查 · 0.13.1');
+    add('strong', '华医网学习助手 V0.14.0');
+    const versionNote = add('small', '学习辅助测试版 · 0.14.0');
     versionNote.style.cssText = 'display:block;color:#52657a;margin:4px 0;';
     const status = add('p', '等待播放器');
     const progress = add('p');
@@ -31,7 +31,7 @@
     bar.style.width = '100%';
     const remaining = add('p');
     const speedInfo = add('p', '倍速：等待检测');
-    const speedLocate = add('button', '定位播放器倍速入口');
+    const speedLocate = add('button', '高亮播放器原生倍速');
     speedLocate.type = 'button';
     speedLocate.style.cssText = 'padding:7px;width:100%;cursor:pointer;margin-bottom:5px;';
     speedLocate.disabled = true;
@@ -60,7 +60,7 @@
             o.textContent = n ? n + ' 星' : '请选择';
             input.appendChild(o);
         }
-        input.value = '5';
+        input.value = '0';
         line.appendChild(input);
         ratingsBox.appendChild(line);
         return input;
@@ -89,15 +89,11 @@
         return Math.floor(n / 60) + ':' + String(Math.floor(n % 60)).padStart(2, '0');
     }
     function readTimes(text) {
-        const clean = Array.from(text, c => c.trim() ? c : ' ').join('');
-        const parts = clean.split('/');
-        for (let i = 0; i < parts.length - 1; i++) {
-            const current = parts[i].trim().split(' ').pop();
-            const total = parts[i + 1].trim().split(' ')[0];
-            const now = seconds(current), end = seconds(total);
-            if (Number.isFinite(now) && Number.isFinite(end) && end > 0 && now <= end) return {current,total,now,end};
-        }
-        return null;
+        const pairs = Array.from(text.matchAll(/(?:^|[^\d:])(\d{1,4}:\d{2}(?::\d{2})?)\s*\/\s*(\d{1,4}:\d{2}(?::\d{2})?)(?![\d:])/g));
+        const valid = pairs.map(m => ({current:m[1],total:m[2],now:seconds(m[1]),end:seconds(m[2])}))
+            .filter(t => Number.isFinite(t.now) && Number.isFinite(t.end) && t.end > 0 && t.now <= t.end);
+        const unique = new Map(valid.map(t => [t.now + '/' + t.end,t]));
+        return unique.size === 1 ? unique.values().next().value : null;
     }
     function pending() {
         return Array.from(document.querySelectorAll('.lessonList .listItem')).filter(row =>
@@ -136,7 +132,7 @@
             const t = e.textContent.trim().toLowerCase();
             return t === '倍速' || nativeRates.includes(t);
         });
-        return candidates.find(e => e.textContent.trim() === '倍速') || candidates[0] || null;
+        return candidates.find(e => e.textContent.trim() === '倍速') || candidates.find(e => e.matches('button, a, [role=button]')) || candidates[0] || null;
     }
     speedLocate.addEventListener('click', e => {
         if (!e.isTrusted || document.hidden || promptText()) return;
@@ -150,12 +146,14 @@
         target.style.outline = '3px solid #ff9800';
         setTimeout(() => { target.style.outline = old; }, 4000);
         speedInfo.textContent = '已定位原生倍速入口，请在播放器中选择。';
+        speedInfo.dataset.located = '1';
     });
     function updateSpeed(prompt) {
         const target = nativeSpeed();
         speedLocate.disabled = Boolean(prompt) || !target;
         speedLocate.style.opacity = speedLocate.disabled ? '0.5' : '1';
-        speedInfo.textContent = target ? '倍速：检测到可见原生入口（' + target.textContent.trim() + '）' : '倍速：未发现可见入口；请将鼠标移到控制栏确认。';
+        if (!target || prompt) delete speedInfo.dataset.located;
+        speedInfo.textContent = target ? (speedInfo.dataset.located ? '已定位原生倍速入口，请在播放器中选择。' : '倍速：检测到可见原生入口（' + target.textContent.trim() + '）') : '倍速：未发现可见入口；请将鼠标移到控制栏确认。';
     }
     function promptText() {
         const phrases = [
@@ -171,24 +169,6 @@
             return t.includes(phrases[0]) ? '评价' : '作业';
         }
         return '';
-    }
-    // Only use the platform's explicit optional homework prompt on a real user click.
-    function optionalClose() {
-        const phrase = '本课程还有课后作业未完成';
-        const question = '是否前往作答';
-        const hits = Array.from(document.querySelectorAll('div, p, span, h1, h2, h3, h4, label, strong')).filter(e => !panel.contains(e) && visible(e) && e.textContent.includes(phrase) && e.textContent.includes(question) && e.textContent.trim().length < 100);
-        for (const hit of hits) {
-            for (let p = hit, depth = 0; p && depth < 7 && p !== document.body; p = p.parentElement, depth++) {
-                const text = p.innerText || '';
-                if (text.length > 180 || !text.includes(phrase) || !text.includes(question)) continue;
-                const controls = Array.from(p.querySelectorAll('button, a, input[type=button], [role=button], div, span')).filter(e => visible(e) && !panel.contains(e) && e.childElementCount === 0);
-                const value = e => (e.value || e.textContent || '').trim();
-                const close = controls.filter(e => value(e) === '关闭');
-                const answer = controls.filter(e => value(e) === '待答题');
-                if (close.length === 1 && answer.length === 1) return close[0];
-            }
-        }
-        return null;
     }
     // Only act on the visible course evaluation dialog, following a real user click.
     // Match the four distinct labeled rows and exactly five recognizable star controls per row.
@@ -390,7 +370,7 @@
         const dialog = prompt === '评价' && finished ? findRatingDialog() : null;
         if ((dialog?.root || null) !== ratingDialog && !ratingBusy) {
             clearPrepared();
-            ratingInputs.forEach(i => { i.value = '5'; });
+            ratingInputs.forEach(i => { i.value = '0'; });
             ratingMessage.textContent = '';
             ratingDialog = dialog?.root || null;
         }
@@ -403,44 +383,18 @@
         const player = document.querySelector('.bplayer-control-wrap');
         return player && readTimes(player.textContent);
     }
-    let transitioning = false;
     go.addEventListener('click', e => {
-        if (!e.isTrusted || document.hidden || transitioning) return;
+        if (!e.isTrusted || document.hidden || promptText()) return;
         const time = snapshot();
         const row = pending()[0];
-        const prompt = promptText();
-        if (!time || time.now < time.end || !row || prompt === '评价') return;
-        const close = prompt === '作业' ? optionalClose() : null;
-        if (prompt && !close) return;
+        if (!time || time.now < time.end || !row) return;
         const name = label(row);
-        const message = close ? '请确认平台已记录本次观看，且允许稍后完成课后作业。本操作仅关闭待答题提示，作业仍须完成。是否进入：' : '请确认本次观看已记录，评价及作业已处理或允许稍后处理。是否进入：';
-        if (!window.confirm(message + name + '？')) return;
-        if (document.hidden || pending()[0] !== row || promptText() !== prompt) return;
-        function navigate() {
-            if (document.hidden || promptText() || pending()[0] !== row || !row.isConnected) return false;
-            const target = Array.from(row.querySelectorAll('a, h1, h2, h3, h4, h5, div, span, p')).find(el => el.childElementCount === 0 && el.textContent.trim() === name && visible(el));
-            action.textContent = '已请求打开：' + name + '。若未跳转，请直接点击右侧课程标题。';
-            row.scrollIntoView({block:'nearest'});
-            (target || row).click();
-            return true;
-        }
-        if (!close) { navigate(); return; }
-        if (optionalClose() !== close) return;
-        transitioning = true;
-        close.click();
-        let checks = 0;
-        const timer = setInterval(() => {
-            checks++;
-            if (document.hidden || checks >= 12 || promptText() === '评价') {
-                clearInterval(timer); transitioning = false;
-                action.textContent = '未确认提示已关闭，请手动处理。';
-                return;
-            }
-            if (!promptText()) {
-                clearInterval(timer); transitioning = false;
-                if (!navigate()) action.textContent = '请核对页面状态后手动选择课程。';
-            }
-        }, 250);
+        if (!window.confirm('请确认平台已记录本次观看，且已按要求处理评价和作业。是否进入：' + name + '？')) return;
+        if (document.hidden || promptText() || pending()[0] !== row || !row.isConnected) return;
+        const target = Array.from(row.querySelectorAll('a, h1, h2, h3, h4, h5, div, span, p')).find(el => el.childElementCount === 0 && el.textContent.trim() === name && visible(el));
+        action.textContent = '已请求打开：' + name + '。若未跳转，请直接点击右侧课程标题。';
+        row.scrollIntoView({block:'nearest'});
+        (target || row).click();
     });
     let lastPrompt = '';
     let lastFinished = false;
@@ -456,14 +410,9 @@
         updateSpeed(prompt);
         const finished = Boolean(time && time.now >= time.end);
         updateRating(prompt, finished);
-        const canDefer = prompt === '作业' && Boolean(optionalClose());
-        // Raise only the helper for the recognized optional homework prompt.
-        // Keep the original overlay and its native controls intact.
-        panel.style.setProperty('z-index', canDefer ? '2147483647' : '99999', 'important');
-        panel.style.setProperty('pointer-events', 'auto', 'important');
         locate.disabled = !rows.length || Boolean(prompt);
-        go.textContent = canDefer ? '稍后作答并进入下一节' : '确认后进入首个待学课程';
-        go.disabled = transitioning || !finished || (Boolean(prompt) && !canDefer) || !rows.length;
+        go.textContent = '确认后进入首个待学课程';
+        go.disabled = !finished || Boolean(prompt) || !rows.length;
         go.style.opacity = go.disabled ? '0.5' : '1';
         if (prompt !== lastPrompt || finished !== lastFinished) {
             document.title = prompt ? '【待处理' + prompt + '】' + originalTitle : finished ? '【视频到达末尾】' + originalTitle : originalTitle;
@@ -482,7 +431,7 @@
         progress.textContent = time.current + ' / ' + time.total + ' (' + percent.toFixed(1) + '%)';
         bar.value = percent;
         remaining.textContent = '剩余时长：' + format(time.end - time.now);
-        note.textContent = prompt === '评价' ? '四项默认五星，可按实际体验修改；确认后填写；无法自动核实时，可核对原网页星级后提交。' : prompt === '作业' ? (canDefer ? '已识别课后作业提示。可确认稍后作答；作业仍须完成。若按钮仍不可点击，请使用原网页关闭按钮。' : '请在原网页处理课后作业。') : finished ? '视频到达末尾。请确认学时、评价和作业状态，再选择下一节。' : '';
+        note.textContent = prompt === '评价' ? '请按实际学习体验选择四项评分，确认后填写；无法自动核实时，可核对原网页星级后提交。' : prompt === '作业' ? '请在原网页处理课后作业；按平台要求完成后再继续。' : finished ? '视频到达末尾。请确认学时、评价和作业状态，再选择下一节。' : '';
         if (!finished) action.textContent = '';
     }
     setInterval(update, 1000);
