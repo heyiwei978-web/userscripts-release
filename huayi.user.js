@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         华医网学习助手
 // @namespace    local.huayi.learning
-// @version      0.14.7
-// @description  华医网课程播放进度、剩余时长、待学课程定位及人工确认的评价和课程导航辅助。不代答考核或修改学时。
+// @version      0.14.8
+// @description  华医网课程播放进度、剩余时长、待学课程定位、可选自动五星评价和人工确认导航。不代答考核或修改学时。
 // @match        https://xxzpx.91huayi.com/*
 // @grant        none
 // @run-at       document-idle
@@ -20,8 +20,8 @@
         panel.appendChild(e);
         return e;
     }
-    add('strong', '华医网学习助手 V0.14.7');
-    const versionNote = add('small', '学习辅助测试版 · 0.14.7');
+    add('strong', '华医网学习助手 V0.14.8');
+    const versionNote = add('small', '学习辅助测试版 · 0.14.8');
     versionNote.style.cssText = 'display:block;color:#52657a;margin:4px 0;';
     const status = add('p', '等待播放器');
     const progress = add('p');
@@ -60,7 +60,7 @@
             o.textContent = n ? n + ' 星' : '请选择';
             input.appendChild(o);
         }
-        input.value = '0';
+        input.value = '5';
         line.appendChild(input);
         ratingsBox.appendChild(line);
         return input;
@@ -702,7 +702,7 @@
         }
         return '';
     }
-    // Only act on the visible course evaluation dialog, following a real user click.
+    // Limit rating actions to the visible end-of-course evaluation dialog.
     // Match the four distinct labeled rows and exactly five recognizable star controls per row.
     const ratingTitle = '请您对本课程进行评价';
     let ratingBusy = false;
@@ -713,7 +713,65 @@
         prepared = null;
         confirmRating.style.display = 'none';
     }
-    ratingInputs.forEach(input => input.addEventListener('change', clearPrepared));
+    // Opt-in is local to this browser. Never infer consent from the score.
+    const autoLabel = add('label', ' 自动提交五星评价');
+    const autoStars = document.createElement('input');
+    autoStars.type = 'checkbox';
+    const autoKey = 'huayi.rating.autoFive';
+    try { autoStars.checked = localStorage.getItem(autoKey) === '1'; } catch {}
+    autoLabel.prepend(autoStars);
+    ratingsBox.before(autoLabel);
+    let autoAttempted = false;
+    let autoTimer;
+    let autoGeneration = 0;
+    function cancelAuto() {
+        clearTimeout(autoTimer);
+        autoTimer = null;
+        autoGeneration++;
+        if (ratingMessage.textContent.startsWith('即将自动提交')) ratingMessage.textContent = '已取消自动提交。';
+    }
+    autoStars.addEventListener('change', event => {
+        cancelAuto();
+        if (!event.isTrusted) return;
+        try { localStorage.setItem(autoKey, autoStars.checked ? '1' : '0'); }
+        catch { ratingMessage.textContent = '自动评价设置仅本页有效。'; }
+        if (!ratingBusy && !submitPending) ratingMessage.textContent = '';
+    });
+    function userEdited() {
+        autoAttempted = true;
+        cancelAuto();
+        clearPrepared();
+    }
+    ratingInputs.forEach(input => input.addEventListener('change', userEdited));
+    document.addEventListener('click', event => {
+        if (event.isTrusted && !panel.contains(event.target) &&
+            (ratingDialog || findRatingDialog()?.root)?.contains(event.target)) userEdited();
+    }, true);
+    function readyForAuto(dialog, url, generation) {
+        const time = snapshot();
+        return autoStars.checked && generation === autoGeneration && !document.hidden &&
+            location.href === url && time && time.now >= time.end &&
+            promptText() === '评价' && findRatingDialog()?.root === dialog.root &&
+            ratingInputs.every(input => input.value === '5');
+    }
+    function scheduleRating(dialog, finished) {
+        if (!finished || !dialog || document.hidden || !autoStars.checked) {
+            cancelAuto();
+            return;
+        }
+        if (autoAttempted || autoTimer || ratingBusy || submitPending || prepared ||
+            !ratingInputs.every(input => input.value === '5') || !ratingRows(dialog.root)) return;
+        const url = location.href;
+        const generation = autoGeneration;
+        ratingMessage.textContent = '即将自动提交四项五星，改分或关闭开关可取消。';
+        autoTimer = setTimeout(() => {
+            autoTimer = null;
+            if (!readyForAuto(dialog, url, generation) || ratingBusy || submitPending || autoAttempted) return;
+            autoAttempted = true;
+            applyScores({dialog, url, generation});
+        }, 1200);
+    }
+
     function findRatingDialog() {
         const headings = Array.from(document.querySelectorAll('div, p, span, h1, h2, h3, h4, label, strong')).filter(e =>
             !panel.contains(e) && visible(e) && e.textContent.trim() === ratingTitle);
@@ -807,8 +865,14 @@
         const states = group.map(k => [k, ...k.querySelectorAll('*')].some(isSelected));
         return states.every((v,i) => v === (i < score));
     }
-    fillRating.addEventListener('click', async event => {
-        if (!event.isTrusted || document.hidden || ratingBusy || submitPending || promptText() !== '评价') return;
+    fillRating.addEventListener('click', event => {
+        if (!event.isTrusted) return;
+        userEdited();
+        applyScores();
+    });
+    async function applyScores(auto) {
+        const valid = () => !auto || readyForAuto(auto.dialog, auto.url, auto.generation);
+        if (!valid() || document.hidden || ratingBusy || submitPending || promptText() !== '评价') return;
         const time = snapshot();
         if (!time || time.now < time.end) return;
         const scores = ratingInputs.map(i => Number(i.value));
@@ -823,19 +887,21 @@
             return;
         }
         const review = ratingNames.map((n,i) => n + '：' + scores[i] + '星').join('；');
-        if (!window.confirm('请确认以下评分符合本节实际学习体验：' + review + '。确认后填写到原网页，仅在能核实评分时提交。')) return;
+        if (!auto && !window.confirm('请确认以下评分符合本节实际学习体验：' + review + '。确认后填写到原网页，仅在能核实评分时提交。')) return;
         clearPrepared();
         ratingBusy = true;
         fillRating.disabled = true;
         try {
             if (document.hidden || promptText() !== '评价' || findRatingDialog()?.root !== dialog.root) return;
             for (let i = 0; i < 4; i++) {
+                if (!valid()) return;
                 const current = ratingRows(dialog.root);
                 if (document.hidden || !current || !dialog.root.isConnected || !visible(dialog.root)) throw new Error('评价控件发生变化');
                 targetStar(current[i][scores[i]-1]).click();
                 await new Promise(resolve => setTimeout(resolve, 120));
             }
             await new Promise(resolve => setTimeout(resolve, 200));
+            if (!valid()) return;
             const verified = ratingRows(dialog.root);
             if (!verified || document.hidden || promptText() !== '评价' || findRatingDialog()?.root !== dialog.root) {
                 ratingMessage.textContent = '评分控件发生变化，请在原网页核对并手动提交。';
@@ -859,13 +925,14 @@
             ratingBusy = false;
             fillRating.disabled = false;
         }
-    });
+    }
     function requestRatingSubmit(dialog) {
         const button = dialog.submit;
         if (submitPending || !button.isConnected || !visible(button) || button.disabled || button.getAttribute('aria-disabled') === 'true' || typeof button.click !== 'function') {
             ratingMessage.textContent = '原网页提交按钮不可用，请在原网页处理。';
             return;
         }
+        autoAttempted = true;
         submitPending = true;
         clearPrepared();
         ratingMessage.textContent = '已请求原网页提交，等待平台反馈。';
@@ -900,12 +967,16 @@
     });
     function updateRating(prompt, finished) {
         const dialog = prompt === '评价' && finished ? findRatingDialog() : null;
+        const progress = snapshot();
+        if (progress && progress.now < progress.end) autoAttempted = false;
         if ((dialog?.root || null) !== ratingDialog && !ratingBusy) {
             clearPrepared();
-            ratingInputs.forEach(i => { i.value = '0'; });
+            cancelAuto();
+            ratingInputs.forEach(i => { i.value = '5'; });
             ratingMessage.textContent = '';
             ratingDialog = dialog?.root || null;
         }
+        scheduleRating(dialog, finished);
         ratingsBox.style.display = prompt === '评价' && finished ? 'block' : 'none';
         fillRating.disabled = ratingBusy || submitPending || !dialog;
         confirmRating.disabled = ratingBusy || submitPending || !dialog;
@@ -964,7 +1035,7 @@
         progress.textContent = time.current + ' / ' + time.total + ' (' + percent.toFixed(1) + '%)';
         bar.value = percent;
         remaining.textContent = '剩余时长：' + format(time.end - time.now);
-        note.textContent = prompt === '评价' ? '可逐项选择或一键填五星，确认后再提交。' : prompt === '作业' ? '请在原网页处理课后作业；按平台要求完成后再继续。' : finished ? '视频到达末尾。请确认学时、评价和作业状态，再选择下一节。' : '';
+        note.textContent = prompt === '评价' ? '四项预选五颗星，可逐项修改。' : prompt === '作业' ? '请在原网页处理课后作业；按平台要求完成后再继续。' : finished ? '视频到达末尾。请确认学时、评价和作业状态，再选择下一节。' : '';
         if (!finished) action.textContent = '';
     }
     setInterval(update, 1000);
