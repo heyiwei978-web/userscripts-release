@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         华医网学习助手
 // @namespace    local.huayi.learning
-// @version      0.14.3
+// @version      0.14.4
 // @description  华医网课程播放进度、剩余时长、待学课程定位及人工确认的评价和课程导航辅助。不代答考核或修改学时。
 // @match        https://xxzpx.91huayi.com/*
 // @grant        none
@@ -20,8 +20,8 @@
         panel.appendChild(e);
         return e;
     }
-    add('strong', '华医网学习助手 V0.14.3');
-    const versionNote = add('small', '学习辅助测试版 · 0.14.3');
+    add('strong', '华医网学习助手 V0.14.4');
+    const versionNote = add('small', '学习辅助测试版 · 0.14.4');
     versionNote.style.cssText = 'display:block;color:#52657a;margin:4px 0;';
     const status = add('p', '等待播放器');
     const progress = add('p');
@@ -129,7 +129,7 @@
         try { localStorage.setItem('huayi.speed.' + key, value); }
         catch { /* Keep using the in-page selection when storage is blocked. */ }
     }
-    const speeds = [1, 1.25, 1.5, 1.75, 2];
+    const speeds = [1, 1.25, 1.5, 1.75, 2, 5];
     const savedRate = Number(readPreference('rate'));
     let preferred = speeds.includes(savedRate) ? savedRate : 2;
     const rateLabel = add('label', '偏好倍速 ');
@@ -181,6 +181,61 @@
         if (event.isTrusted) syncRate(promptText(), true, true);
     });
     speedInfo.before(rateStatus, applyRate);
+    const measured = add('div');
+    measured.style.cssText = 'font-weight:bold;margin:6px 0;line-height:1.5;';
+    applyRate.before(measured);
+    let sample;
+    function clearSample(message = '测速中…') {
+        sample = null;
+        measured.textContent = message;
+        measured.style.color = '#52657a';
+    }
+    for (const event of ['seeking', 'emptied', 'pause', 'playing']) {
+        document.addEventListener(event, e => {
+            if (e.target === sample?.video) clearSample(event === 'pause' ? '实测：已暂停' : undefined);
+        }, true);
+    }
+    document.addEventListener('visibilitychange', () => clearSample());
+    function measureSpeed(prompt) {
+        const video = courseVideo();
+        if (!video || document.hidden || video.readyState < 1) return clearSample('实测：等待视频');
+        if (video.paused || video.ended) return clearSample('实测：已暂停');
+        if (video.seeking) return clearSample();
+        const now = performance.now();
+        const position = video.currentTime;
+        const source = video.srcObject || video.currentSrc;
+        const last = sample;
+        sample = {video, now, position, source, preferred};
+        if (!last || last.video !== video || last.source !== source || last.preferred !== preferred) {
+            measured.textContent = '测速中…';
+            measured.style.color = '#52657a';
+            return;
+        }
+        const seconds = (now - last.now) / 1000;
+        const progress = position - last.position;
+        if (seconds < 0.5 || seconds > 3 || progress < 0) return clearSample();
+        const speed = progress / seconds;
+        const slow = autoRate.checked && speed < preferred * 0.9;
+        // A media property can reflect the request even when the player
+        // clock continues at 1×. Try the linked public player only once.
+        const state = sessions.get(video);
+        if (slow && !prompt && lockRate.checked && state?.locked && !state.triedPlayer &&
+            state.source === source && state.rate === preferred && video.readyState >= 3 &&
+            speed > 0.5 && video.playbackRate === preferred) {
+            try {
+                const write = rateWriter(video, preferred, true);
+                if (write) {
+                    state.triedPlayer = true;
+                    Promise.resolve(write()).then(result => {
+                        if (result === false) state.refused = true;
+                    }, () => { state.refused = true; });
+                }
+            } catch { state.triedPlayer = true; state.refused = true; }
+        }
+        measured.style.color = slow ? '#ad4200' : '#006649';
+        measured.textContent = '实测 ' + speed.toFixed(1) + '× · ' + seconds.toFixed(1) +
+            ' 秒播放 ' + progress.toFixed(1) + ' 秒' + (slow ? '（低于目标 ' + preferred + '×）' : '');
+    }
     const sessions = new WeakMap();
     document.addEventListener('emptied', event => sessions.delete(event.target), true);
     // Wait for playback to advance before the first automatic write.
@@ -233,7 +288,7 @@
 
     // Use only a published instance tied to this video. Never fall back
     // to a direct media write when a player rejects or limits a rate.
-    function rateWriter(video, rate) {
+    function rateWriter(video, rate, playerOnly = false) {
         const root = video.closest('.video-js');
         const player = (root && window.videojs?.getPlayer?.(root)) || window.player;
         if (player && (player.getMediaElement?.() === video ||
@@ -246,12 +301,12 @@
             if (typeof player.playbackRate === 'function') return () => player.playbackRate(rate);
             return null;
         }
-        return () => { video.playbackRate = rate; };
+        return playerOnly ? null : () => { video.playbackRate = rate; };
     }
 
     function showRate(video, message = '') {
         const actual = video.playbackRate;
-        rateStatus.textContent = (Number.isFinite(actual) ? '实际 ' + actual + '×' : '实际速度未知') + message;
+        rateStatus.textContent = (Number.isFinite(actual) ? '接口读数 ' + actual + '×' : '接口读数未知') + message;
     }
     document.addEventListener('ratechange', event => {
         if (event.target === courseVideo()) syncRate(promptText(), false);
@@ -287,7 +342,7 @@
             }
         }
         applyRate.disabled = video.playbackRate === preferred;
-        showRate(video, applyRate.disabled ? '（已锁定）' :
+        showRate(video, state.refused ? '（播放器未接受调整）' : applyRate.disabled ? '（已设置，见下方实测）' :
             video.paused ? '（开播后锁定）' : '（目标 ' + preferred + '×，尚未生效）');
     }
     document.addEventListener('playing', event => {
@@ -363,12 +418,13 @@
         speedInfo.dataset.located = '1';
     });
     function updateSpeed(prompt) {
+        measureSpeed(prompt);
         syncRate(prompt);
         const target = nativeSpeed();
         speedLocate.disabled = Boolean(prompt) || !target;
         speedLocate.style.opacity = speedLocate.disabled ? '0.5' : '1';
         if (!target || prompt) delete speedInfo.dataset.located;
-        speedInfo.textContent = target ? (speedInfo.dataset.located ? '已定位原生倍速入口，请在播放器中选择。' : '倍速：检测到可见原生入口（' + target.textContent.trim() + '）') : '未发现原生倍速入口，以上方实际速度为准。';
+        speedInfo.textContent = target ? (speedInfo.dataset.located ? '已定位原生倍速入口，请在播放器中选择。' : '倍速：检测到可见原生入口（' + target.textContent.trim() + '）') : '未发现原生倍速入口，以上方实测为准。';
     }
     function promptText() {
         const phrases = [
