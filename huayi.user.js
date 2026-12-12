@@ -1,0 +1,490 @@
+// ==UserScript==
+// @name         华医网学习助手
+// @namespace    local.huayi.learning
+// @version      0.13.1
+// @description  华医网课程播放进度、剩余时长、待学课程定位及人工确认的评价和课程导航辅助。不代答考核或修改学时。
+// @match        https://xxzpx.91huayi.com/*
+// @grant        none
+// @run-at       document-idle
+// @noframes
+// ==/UserScript==
+(function () {
+    'use strict';
+    if (document.getElementById('huayi-helper-v013')) return;
+    const panel = document.createElement('div');
+    panel.id = 'huayi-helper-v013';
+    panel.style.cssText = 'position:fixed;top:100px;right:20px;z-index:99999;background:white;color:#123;border:2px solid #008acb;border-radius:10px;padding:15px;width:270px;max-height:80vh;overflow:auto;box-shadow:0 4px 15px #0003;font:14px Arial,sans-serif;';
+    function add(tag, text) {
+        const e = document.createElement(tag);
+        e.textContent = text || '';
+        panel.appendChild(e);
+        return e;
+    }
+    add('strong', '华医网学习助手 V0.13.1');
+    const versionNote = add('small', '版本更新检查 · 0.13.1');
+    versionNote.style.cssText = 'display:block;color:#52657a;margin:4px 0;';
+    const status = add('p', '等待播放器');
+    const progress = add('p');
+    const bar = add('progress');
+    bar.max = 100;
+    bar.value = 0;
+    bar.style.width = '100%';
+    const remaining = add('p');
+    const speedInfo = add('p', '倍速：等待检测');
+    const speedLocate = add('button', '定位播放器倍速入口');
+    speedLocate.type = 'button';
+    speedLocate.style.cssText = 'padding:7px;width:100%;cursor:pointer;margin-bottom:5px;';
+    speedLocate.disabled = true;
+    const count = add('p');
+    const next = add('p');
+    const note = add('p');
+    const locate = add('button', '定位首个未学习课程');
+    locate.type = 'button';
+    locate.style.cssText = 'padding:8px;width:100%;cursor:pointer;';
+    const go = add('button', '确认后进入首个待学课程');
+    go.type = 'button';
+    go.style.cssText = 'padding:8px;width:100%;margin-top:8px;cursor:pointer;background:#008acb;color:white;border:0;border-radius:5px;';
+    go.disabled = true;
+    const action = add('p');
+    const ratingsBox = add('div');
+    ratingsBox.style.cssText = 'display:none;border-top:1px solid #ccc;margin-top:8px;padding-top:8px;';
+    const ratingNames = ['课程评价', '重点突出', '符合需求', '授课老师'];
+    const ratingInputs = ratingNames.map(name => {
+        const line = document.createElement('label');
+        line.style.cssText = 'display:flex;justify-content:space-between;align-items:center;margin:5px 0;';
+        line.appendChild(document.createTextNode(name));
+        const input = document.createElement('select');
+        for (let n = 0; n <= 5; n++) {
+            const o = document.createElement('option');
+            o.value = String(n);
+            o.textContent = n ? n + ' 星' : '请选择';
+            input.appendChild(o);
+        }
+        input.value = '5';
+        line.appendChild(input);
+        ratingsBox.appendChild(line);
+        return input;
+    });
+    const fillRating = document.createElement('button');
+    fillRating.type = 'button';
+    fillRating.textContent = '应用评分并提交';
+    fillRating.style.cssText = 'width:100%;padding:8px;margin-top:5px;cursor:pointer;';
+    ratingsBox.appendChild(fillRating);
+    const confirmRating = document.createElement('button');
+    confirmRating.type = 'button';
+    confirmRating.textContent = '核对原网页星级后提交';
+    confirmRating.style.cssText = 'display:none;width:100%;padding:8px;margin-top:5px;cursor:pointer;background:#008acb;color:white;border:0;border-radius:5px;';
+    ratingsBox.appendChild(confirmRating);
+    const ratingMessage = document.createElement('p');
+    ratingsBox.appendChild(ratingMessage);
+    document.body.appendChild(panel);
+    function seconds(s) {
+        const a = s.split(':');
+        if (a.length < 2 || a.length > 3) return NaN;
+        if (a.some(n => !n || !Array.from(n).every(c => c >= '0' && c <= '9'))) return NaN;
+        if (a.slice(1).some(n => Number(n) >= 60)) return NaN;
+        return a.reduce((t, n) => t * 60 + Number(n), 0);
+    }
+    function format(n) {
+        return Math.floor(n / 60) + ':' + String(Math.floor(n % 60)).padStart(2, '0');
+    }
+    function readTimes(text) {
+        const clean = Array.from(text, c => c.trim() ? c : ' ').join('');
+        const parts = clean.split('/');
+        for (let i = 0; i < parts.length - 1; i++) {
+            const current = parts[i].trim().split(' ').pop();
+            const total = parts[i + 1].trim().split(' ')[0];
+            const now = seconds(current), end = seconds(total);
+            if (Number.isFinite(now) && Number.isFinite(end) && end > 0 && now <= end) return {current,total,now,end};
+        }
+        return null;
+    }
+    function pending() {
+        return Array.from(document.querySelectorAll('.lessonList .listItem')).filter(row =>
+            Array.from(row.querySelectorAll('.likeNumber button')).some(b => b.textContent.trim() === '未学习'));
+    }
+    function label(row) {
+        const lines = row.innerText.split('\n').map(s => s.trim()).filter(Boolean);
+        return lines.find(s => s !== '未学习') || '请查看右侧目录';
+    }
+    locate.addEventListener('click', () => {
+        const row = pending()[0];
+        if (!row) return;
+        row.scrollIntoView({block:'nearest',behavior:'smooth'});
+        const old = row.style.outline;
+        row.style.outline = '3px solid #00aadd';
+        setTimeout(() => { row.style.outline = old; }, 4000);
+    });
+    // Identify visible platform prompts.
+    function visible(e) {
+        if (!e.getClientRects().length) return false;
+        for (let p = e; p; p = p.parentElement) {
+            const css = getComputedStyle(p);
+            if (css.display === 'none' || css.visibility === 'hidden' || Number(css.opacity) === 0 || p.hidden) return false;
+        }
+        return true;
+    }
+    // Only locate the player's own displayed rate control. No forced rate,
+    // hidden-menu invocation or changes to the platform's study records.
+    const nativeRates = ['0.5x', '1x', '1.25x', '1.5x', '2x', '0.5倍', '1倍', '1.25倍', '1.5倍', '2倍'];
+    function nativeSpeed() {
+        const player = document.querySelector('.bplayer-control-wrap');
+        if (!player) return null;
+        const nodes = Array.from(player.querySelectorAll('button, a, div, span, li, label, [role=button]'));
+        const candidates = nodes.filter(e => {
+            if (e.childElementCount || !visible(e)) return false;
+            const t = e.textContent.trim().toLowerCase();
+            return t === '倍速' || nativeRates.includes(t);
+        });
+        return candidates.find(e => e.textContent.trim() === '倍速') || candidates[0] || null;
+    }
+    speedLocate.addEventListener('click', e => {
+        if (!e.isTrusted || document.hidden || promptText()) return;
+        const target = nativeSpeed();
+        if (!target) {
+            speedInfo.textContent = '未发现可见倍速入口，请先将鼠标移到视频控制栏。';
+            return;
+        }
+        const old = target.style.outline;
+        target.scrollIntoView({block:'nearest'});
+        target.style.outline = '3px solid #ff9800';
+        setTimeout(() => { target.style.outline = old; }, 4000);
+        speedInfo.textContent = '已定位原生倍速入口，请在播放器中选择。';
+    });
+    function updateSpeed(prompt) {
+        const target = nativeSpeed();
+        speedLocate.disabled = Boolean(prompt) || !target;
+        speedLocate.style.opacity = speedLocate.disabled ? '0.5' : '1';
+        speedInfo.textContent = target ? '倍速：检测到可见原生入口（' + target.textContent.trim() + '）' : '倍速：未发现可见入口；请将鼠标移到控制栏确认。';
+    }
+    function promptText() {
+        const phrases = [
+            '请您对本课程进行评价',
+            '本课程还有课后作业未完成',
+            '是否前往作答'
+        ];
+        for (const e of document.querySelectorAll('div, p, span, h1, h2, h3, h4, label, strong')) {
+            if (panel.contains(e) || e.childElementCount > 3) continue;
+            const t = e.textContent.trim();
+            if (t.length > 100 || !phrases.some(x => t.includes(x))) continue;
+            if (!visible(e)) continue;
+            return t.includes(phrases[0]) ? '评价' : '作业';
+        }
+        return '';
+    }
+    // Only use the platform's explicit optional homework prompt on a real user click.
+    function optionalClose() {
+        const phrase = '本课程还有课后作业未完成';
+        const question = '是否前往作答';
+        const hits = Array.from(document.querySelectorAll('div, p, span, h1, h2, h3, h4, label, strong')).filter(e => !panel.contains(e) && visible(e) && e.textContent.includes(phrase) && e.textContent.includes(question) && e.textContent.trim().length < 100);
+        for (const hit of hits) {
+            for (let p = hit, depth = 0; p && depth < 7 && p !== document.body; p = p.parentElement, depth++) {
+                const text = p.innerText || '';
+                if (text.length > 180 || !text.includes(phrase) || !text.includes(question)) continue;
+                const controls = Array.from(p.querySelectorAll('button, a, input[type=button], [role=button], div, span')).filter(e => visible(e) && !panel.contains(e) && e.childElementCount === 0);
+                const value = e => (e.value || e.textContent || '').trim();
+                const close = controls.filter(e => value(e) === '关闭');
+                const answer = controls.filter(e => value(e) === '待答题');
+                if (close.length === 1 && answer.length === 1) return close[0];
+            }
+        }
+        return null;
+    }
+    // Only act on the visible course evaluation dialog, following a real user click.
+    // Match the four distinct labeled rows and exactly five recognizable star controls per row.
+    const ratingTitle = '请您对本课程进行评价';
+    let ratingBusy = false;
+    let ratingDialog = null;
+    let prepared = null;
+    let submitPending = false;
+    function clearPrepared() {
+        prepared = null;
+        confirmRating.style.display = 'none';
+    }
+    ratingInputs.forEach(input => input.addEventListener('change', clearPrepared));
+    function findRatingDialog() {
+        const headings = Array.from(document.querySelectorAll('div, p, span, h1, h2, h3, h4, label, strong')).filter(e =>
+            !panel.contains(e) && visible(e) && e.textContent.trim() === ratingTitle);
+        for (const heading of headings) {
+            for (let p = heading, depth = 0; p && p !== document.body && depth < 10; p = p.parentElement, depth++) {
+                const t = p.innerText || '';
+                if (t.length > 250 || !ratingNames.every(n => t.includes(n))) continue;
+                const submit = Array.from(p.querySelectorAll('button, a, input[type=button], input[type=submit], [role=button], div, span')).filter(e =>
+                    visible(e) && !panel.contains(e) && e.childElementCount === 0 && (e.value || e.textContent || '').trim() === '提交');
+                if (submit.length === 1) return {root:p, submit:submit[0]};
+            }
+        }
+        return null;
+    }
+    function starLike(e) {
+        const t = [e.getAttribute('class'), e.getAttribute('aria-label'), e.getAttribute('title'), e.textContent].filter(Boolean).join(' ').toLowerCase();
+        return ['star', 'rate', '星', '★', '☆'].some(k => t.includes(k));
+    }
+    function starGroups(row) {
+        // Prefer a group of five sibling controls so nested icons are not counted twice.
+        const groups = [];
+        for (const p of [row, ...row.querySelectorAll('*')]) {
+            const kids = Array.from(p.children).filter(visible);
+            if (kids.length !== 5) continue;
+            if (!kids.every(k => starLike(k) || Array.from(k.querySelectorAll('*')).some(starLike))) continue;
+            if (kids.some(k => k.textContent.trim().length > 25)) continue;
+            groups.push(kids);
+        }
+        // Nested equivalent groups may exist; ambiguous groups are not operated.
+        if (groups.length === 1) return groups[0];
+        return null;
+    }
+    function nativeRatingRows(root) {
+        // Observed on the actual page: div.pj_box_pj > ... > dl > dd > i.
+        // Never include the helper panel or the separate public rating widget.
+        const scopes = Array.from(root.querySelectorAll('.pj_box_pj')).filter(visible);
+        if (root.matches('.pj_box_pj') && visible(root)) scopes.unshift(root);
+        if (!scopes.length) return null;
+        const rows = [];
+        for (const name of ratingNames) {
+            const matches = Array.from(new Set(scopes.flatMap(scope => Array.from(scope.querySelectorAll('dl'))))).filter(dl => {
+                if (!visible(dl)) return false;
+                const dt = Array.from(dl.children).filter(e => e.tagName === 'DT');
+                const labelText = dt.length === 1 ? dt[0].textContent.trim() : '';
+                if (labelText === name) return true;
+                const text = dl.innerText || '';
+                return text.includes(name) && !ratingNames.some(other => other !== name && text.includes(other));
+            });
+            if (matches.length !== 1) return null;
+            const stars = Array.from(matches[0].querySelectorAll('dd > i')).filter(visible);
+            if (stars.length !== 5 || !stars.every(e => typeof e.click === 'function')) return null;
+            if (!stars.every(e => e.parentElement === stars[0].parentElement)) return null;
+            rows.push(stars);
+        }
+        return new Set(rows.flat()).size === 20 ? rows : null;
+    }
+    function ratingRows(root) {
+        const native = nativeRatingRows(root);
+        if (native) return native;
+        const results = [];
+        for (const name of ratingNames) {
+            const labels = Array.from(root.querySelectorAll('*')).filter(e => e.childElementCount === 0 && visible(e) && e.textContent.trim() === name);
+            const candidates = [];
+            for (const label of labels) {
+                for (let p = label.parentElement; p && p !== root; p = p.parentElement) {
+                    const text = p.innerText || '';
+                    if (ratingNames.some(other => other !== name && text.includes(other))) break;
+                    const group = starGroups(p);
+                    if (group) { candidates.push(group); break; }
+                }
+            }
+            if (candidates.length !== 1) return null;
+            results.push(candidates[0]);
+        }
+        if (new Set(results.flat()).size !== 20) return null;
+        return results;
+    }
+    function targetStar(e) {
+        const inner = Array.from(e.querySelectorAll('button, a, [role=radio], [role=button], input, i, svg')).filter(x => visible(x) && starLike(x));
+        return inner.length === 1 && typeof inner[0].click === 'function' ? inner[0] : e;
+    }
+    function scoreSelected(group, score) {
+        // Verify conventional selected/filled star states; unknown widgets fail closed.
+        const isSelected = e => {
+            if (e.getAttribute('aria-checked') === 'true' || e.getAttribute('aria-pressed') === 'true') return true;
+            const cls = (e.getAttribute('class') || '').toLowerCase().split(' ');
+            return cls.some(c => ['active','selected','checked','filled','on','full','layui-icon-rate-solid','ant-rate-star-full','el-icon-star-on','ivu-rate-star-full','is-active','is-selected','is-checked','star-on','star-full','star-active','star-selected','icon-star-fill'].includes(c));
+        };
+        const directRadio = group.map(k => [k,...k.querySelectorAll('[role=radio],input[type=radio]')].some(x => x.getAttribute('aria-checked') === 'true' || x.checked === true));
+        if (directRadio.filter(Boolean).length === 1 && directRadio[score-1]) return true;
+        const states = group.map(k => [k, ...k.querySelectorAll('*')].some(isSelected));
+        return states.every((v,i) => v === (i < score));
+    }
+    fillRating.addEventListener('click', async event => {
+        if (!event.isTrusted || document.hidden || ratingBusy || submitPending || promptText() !== '评价') return;
+        const time = snapshot();
+        if (!time || time.now < time.end) return;
+        const scores = ratingInputs.map(i => Number(i.value));
+        if (scores.some(n => n < 1 || n > 5)) {
+            ratingMessage.textContent = '请先按实际体验选择四项评分。';
+            return;
+        }
+        const dialog = findRatingDialog();
+        const groups = dialog && ratingRows(dialog.root);
+        if (!groups) {
+            ratingMessage.textContent = '尚不能可靠识别本页星级控件，请在原网页评价并提交。';
+            return;
+        }
+        const review = ratingNames.map((n,i) => n + '：' + scores[i] + '星').join('；');
+        if (!window.confirm('请确认以下评分符合本节实际学习体验：' + review + '。确认后填写到原网页，仅在能核实评分时提交。')) return;
+        clearPrepared();
+        ratingBusy = true;
+        fillRating.disabled = true;
+        try {
+            if (document.hidden || promptText() !== '评价' || findRatingDialog()?.root !== dialog.root) return;
+            for (let i = 0; i < 4; i++) {
+                const current = ratingRows(dialog.root);
+                if (document.hidden || !current || !dialog.root.isConnected || !visible(dialog.root)) throw new Error('评价控件发生变化');
+                targetStar(current[i][scores[i]-1]).click();
+                await new Promise(resolve => setTimeout(resolve, 120));
+            }
+            await new Promise(resolve => setTimeout(resolve, 200));
+            const verified = ratingRows(dialog.root);
+            if (!verified || document.hidden || promptText() !== '评价' || findRatingDialog()?.root !== dialog.root) {
+                ratingMessage.textContent = '评分控件发生变化，请在原网页核对并手动提交。';
+                return;
+            }
+            // The screenshot establishes tag structure, not the selected CSS class.
+            // Submit only if the original controls independently confirm all four scores.
+            if (!verified.every((g,i) => scoreSelected(g,scores[i]))) {
+                prepared = {root:dialog.root, scores:scores.slice(), url:location.href};
+                confirmRating.style.display = 'block';
+                ratingMessage.textContent = '已填写星级，但无法自动核实选中样式。请查看原网页四项星级，确认无误后点击上方核对提交按钮。';
+                return;
+            }
+            const currentDialog = findRatingDialog();
+            if (!currentDialog || currentDialog.root !== dialog.root || currentDialog.submit.disabled || currentDialog.submit.getAttribute('aria-disabled') === 'true' || !visible(currentDialog.submit)) return;
+            requestRatingSubmit(currentDialog);
+
+        } catch (error) {
+            ratingMessage.textContent = '未完成提交，请核对原网页评分并手动处理。';
+        } finally {
+            ratingBusy = false;
+            fillRating.disabled = false;
+        }
+    });
+    function requestRatingSubmit(dialog) {
+        const button = dialog.submit;
+        if (submitPending || !button.isConnected || !visible(button) || button.disabled || button.getAttribute('aria-disabled') === 'true' || typeof button.click !== 'function') {
+            ratingMessage.textContent = '原网页提交按钮不可用，请在原网页处理。';
+            return;
+        }
+        submitPending = true;
+        clearPrepared();
+        ratingMessage.textContent = '已请求原网页提交，等待平台反馈。';
+        try { button.click(); }
+        catch (error) { ratingMessage.textContent = '提交请求失败，请使用原网页按钮。'; }
+        setTimeout(() => {
+            submitPending = false;
+            if (promptText() === '评价' && findRatingDialog()?.root === dialog.root) {
+                ratingMessage.textContent = '评价窗口仍未关闭，无法确认提交成功。请直接点击原网页提交按钮。';
+                if (button.isConnected && visible(button)) {
+                    const old = button.style.outline;
+                    button.style.outline = '3px solid #ff9800';
+                    button.scrollIntoView({block:'nearest'});
+                    setTimeout(() => { button.style.outline = old; }, 3500);
+                }
+            }
+        }, 1800);
+    }
+    confirmRating.addEventListener('click', event => {
+        if (!event.isTrusted || document.hidden || ratingBusy || submitPending || !prepared) return;
+        const dialog = findRatingDialog();
+        const time = snapshot();
+        if (!dialog || dialog.root !== prepared.root || prepared.url !== location.href || promptText() !== '评价' || !time || time.now < time.end || !ratingRows(dialog.root) || ratingInputs.some((input,i) => Number(input.value) !== prepared.scores[i])) {
+            clearPrepared();
+            ratingMessage.textContent = '课程或评分已变化，请重新填写并核对。';
+            return;
+        }
+        const review = ratingNames.map((name,i) => name + '：' + prepared.scores[i] + '星').join('；');
+        if (!window.confirm('请确认原网页实际显示的四项评分与以下一致，且符合本节学习体验：' + review + '。确认后提交。')) return;
+        if (findRatingDialog()?.root !== dialog.root || document.hidden) return;
+        requestRatingSubmit(dialog);
+    });
+    function updateRating(prompt, finished) {
+        const dialog = prompt === '评价' && finished ? findRatingDialog() : null;
+        if ((dialog?.root || null) !== ratingDialog && !ratingBusy) {
+            clearPrepared();
+            ratingInputs.forEach(i => { i.value = '5'; });
+            ratingMessage.textContent = '';
+            ratingDialog = dialog?.root || null;
+        }
+        ratingsBox.style.display = prompt === '评价' && finished ? 'block' : 'none';
+        fillRating.disabled = ratingBusy || submitPending || !dialog;
+        confirmRating.disabled = ratingBusy || submitPending || !dialog;
+        if (prompt === '评价' && finished && !dialog) ratingMessage.textContent = '未定位提交按钮，请使用原网页评价。';
+    }
+    function snapshot() {
+        const player = document.querySelector('.bplayer-control-wrap');
+        return player && readTimes(player.textContent);
+    }
+    let transitioning = false;
+    go.addEventListener('click', e => {
+        if (!e.isTrusted || document.hidden || transitioning) return;
+        const time = snapshot();
+        const row = pending()[0];
+        const prompt = promptText();
+        if (!time || time.now < time.end || !row || prompt === '评价') return;
+        const close = prompt === '作业' ? optionalClose() : null;
+        if (prompt && !close) return;
+        const name = label(row);
+        const message = close ? '请确认平台已记录本次观看，且允许稍后完成课后作业。本操作仅关闭待答题提示，作业仍须完成。是否进入：' : '请确认本次观看已记录，评价及作业已处理或允许稍后处理。是否进入：';
+        if (!window.confirm(message + name + '？')) return;
+        if (document.hidden || pending()[0] !== row || promptText() !== prompt) return;
+        function navigate() {
+            if (document.hidden || promptText() || pending()[0] !== row || !row.isConnected) return false;
+            const target = Array.from(row.querySelectorAll('a, h1, h2, h3, h4, h5, div, span, p')).find(el => el.childElementCount === 0 && el.textContent.trim() === name && visible(el));
+            action.textContent = '已请求打开：' + name + '。若未跳转，请直接点击右侧课程标题。';
+            row.scrollIntoView({block:'nearest'});
+            (target || row).click();
+            return true;
+        }
+        if (!close) { navigate(); return; }
+        if (optionalClose() !== close) return;
+        transitioning = true;
+        close.click();
+        let checks = 0;
+        const timer = setInterval(() => {
+            checks++;
+            if (document.hidden || checks >= 12 || promptText() === '评价') {
+                clearInterval(timer); transitioning = false;
+                action.textContent = '未确认提示已关闭，请手动处理。';
+                return;
+            }
+            if (!promptText()) {
+                clearInterval(timer); transitioning = false;
+                if (!navigate()) action.textContent = '请核对页面状态后手动选择课程。';
+            }
+        }, 250);
+    });
+    let lastPrompt = '';
+    let lastFinished = false;
+    const originalTitle = document.title;
+    function update() {
+        const player = document.querySelector('.bplayer-control-wrap');
+        const time = player && readTimes(player.textContent);
+        const rows = pending();
+        count.textContent = '当前目录未学习：' + rows.length + ' 节';
+        next.textContent = rows.length ? '首个待学：' + label(rows[0]) : '当前目录未检出未学习课程';
+        locate.disabled = !rows.length;
+        const prompt = promptText();
+        updateSpeed(prompt);
+        const finished = Boolean(time && time.now >= time.end);
+        updateRating(prompt, finished);
+        const canDefer = prompt === '作业' && Boolean(optionalClose());
+        // Raise only the helper for the recognized optional homework prompt.
+        // Keep the original overlay and its native controls intact.
+        panel.style.setProperty('z-index', canDefer ? '2147483647' : '99999', 'important');
+        panel.style.setProperty('pointer-events', 'auto', 'important');
+        locate.disabled = !rows.length || Boolean(prompt);
+        go.textContent = canDefer ? '稍后作答并进入下一节' : '确认后进入首个待学课程';
+        go.disabled = transitioning || !finished || (Boolean(prompt) && !canDefer) || !rows.length;
+        go.style.opacity = go.disabled ? '0.5' : '1';
+        if (prompt !== lastPrompt || finished !== lastFinished) {
+            document.title = prompt ? '【待处理' + prompt + '】' + originalTitle : finished ? '【视频到达末尾】' + originalTitle : originalTitle;
+            lastPrompt = prompt;
+            lastFinished = finished;
+        }
+        if (!time) {
+            status.textContent = '等待正式播放器时间';
+            progress.textContent = remaining.textContent = '';
+            note.textContent = prompt ? '请在平台手动处理' + prompt + '。' : '';
+            bar.value = 0;
+            return;
+        }
+        const percent = time.now / time.end * 100;
+        status.textContent = '已连接百家云播放器';
+        progress.textContent = time.current + ' / ' + time.total + ' (' + percent.toFixed(1) + '%)';
+        bar.value = percent;
+        remaining.textContent = '剩余时长：' + format(time.end - time.now);
+        note.textContent = prompt === '评价' ? '四项默认五星，可按实际体验修改；确认后填写；无法自动核实时，可核对原网页星级后提交。' : prompt === '作业' ? (canDefer ? '已识别课后作业提示。可确认稍后作答；作业仍须完成。若按钮仍不可点击，请使用原网页关闭按钮。' : '请在原网页处理课后作业。') : finished ? '视频到达末尾。请确认学时、评价和作业状态，再选择下一节。' : '';
+        if (!finished) action.textContent = '';
+    }
+    setInterval(update, 1000);
+    update();
+})();
