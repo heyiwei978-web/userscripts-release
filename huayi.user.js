@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         华医网学习助手
 // @namespace    local.huayi.learning
-// @version      0.14.4
+// @version      0.14.5
 // @description  华医网课程播放进度、剩余时长、待学课程定位及人工确认的评价和课程导航辅助。不代答考核或修改学时。
 // @match        https://xxzpx.91huayi.com/*
 // @grant        none
@@ -20,8 +20,8 @@
         panel.appendChild(e);
         return e;
     }
-    add('strong', '华医网学习助手 V0.14.4');
-    const versionNote = add('small', '学习辅助测试版 · 0.14.4');
+    add('strong', '华医网学习助手 V0.14.5');
+    const versionNote = add('small', '学习辅助测试版 · 0.14.5');
     versionNote.style.cssText = 'display:block;color:#52657a;margin:4px 0;';
     const status = add('p', '等待播放器');
     const progress = add('p');
@@ -198,6 +198,12 @@
     document.addEventListener('visibilitychange', () => clearSample());
     function measureSpeed(prompt) {
         const video = courseVideo();
+        if (!video && !document.hidden && !prompt) {
+            const controls = document.querySelector('.bplayer-control-wrap');
+            const time = controls && readTimes(controls.textContent);
+            if (time) return estimateClock(controls, time);
+        }
+        clockSample = null;
         if (!video || document.hidden || video.readyState < 1) return clearSample('实测：等待视频');
         if (video.paused || video.ended) return clearSample('实测：已暂停');
         if (video.seeking) return clearSample();
@@ -249,18 +255,73 @@
     }
     document.addEventListener('timeupdate', event => {
         const video = event.target;
-        if (video instanceof HTMLVideoElement && !sessions.has(video) &&
+        if (video instanceof HTMLMediaElement && !sessions.has(video) &&
             autoRate.checked && !video.paused && started(video) && video === courseVideo()) {
             syncRate(promptText());
         }
     }, true);
 
+    function chooseMedia(nodes, controls) {
+        const ready = nodes.filter(m => m.readyState >= 1 && !m.error);
+        const active = ready.filter(m => !m.paused && !m.ended);
+        const pool = active.length ? active : ready;
+        if (pool.length === 1) return pool[0];
+        const clock = controls && readTimes(controls.textContent);
+        if (clock) {
+            const matched = pool.filter(m => Math.abs(m.currentTime - clock.now) < 3 &&
+                Math.abs(m.duration - clock.end) < 3);
+            if (matched.length === 1) return matched[0];
+        }
+        return null;
+    }
+
+    function collectMedia(root, info) {
+        const nodes = Array.from(root.querySelectorAll('video,audio'));
+        for (const el of root.querySelectorAll('*')) {
+            if (el.shadowRoot) nodes.push(...collectMedia(el.shadowRoot, info));
+            if (el.localName === 'canvas') info.canvases++;
+            if (el.localName !== 'iframe') continue;
+            const doc = el.contentDocument;
+            if (doc) nodes.push(...collectMedia(doc, info));
+            else info.inaccessible++;
+        }
+        return nodes;
+    }
+
+    let mediaHint = '';
     function courseVideo() {
         const controls = document.querySelector('.bplayer-control-wrap');
-        for (let root = controls || document.body; root; root = root.parentElement) {
-            const videos = Array.from(root.querySelectorAll('video')).filter(visible);
-            if (videos.length) return videos.length === 1 ? videos[0] : null;
+        const info = {inaccessible:0, canvases:0};
+        let fallback = null, paused = null;
+        let count = 0;
+        if (controls) {
+            try {
+                const player = window.player;
+                const media = player?.getMediaElement?.();
+                const container = player?.getContainer?.();
+                if (container?.contains(controls) && media instanceof HTMLMediaElement) fallback = media;
+            } catch { /* A public instance may still be initializing. */ }
         }
+        // Prefer the closest player scope with a running track. A paused
+        // placeholder inside the controls must not hide an active sibling.
+        for (let root = controls?.parentElement || document.body; root; root = root.parentElement) {
+            info.inaccessible = info.canvases = 0;
+            const nodes = controls ? collectMedia(root, info) : Array.from(root.querySelectorAll('video')).filter(visible);
+            if (fallback && !nodes.includes(fallback)) nodes.push(fallback);
+            count = nodes.length;
+            const selected = chooseMedia(nodes, controls);
+            if (selected && !selected.paused && !selected.ended) return selected;
+            if (nodes.some(m => m.readyState && !m.paused && !m.ended && !m.error)) {
+                mediaHint = '多个媒体正在播放，无法确定课程';
+                return null;
+            }
+            if (selected && !selected.ended) paused ||= selected;
+            if (root === document.body) break;
+        }
+        if (paused) return paused;
+        mediaHint = count ? '检测到 ' + count + ' 个媒体，未确定可用音视频' :
+            info.inaccessible ? '内嵌页面不可访问，未找到媒体' :
+            info.canvases ? '仅检测到画布，未找到音视频' : '未找到视频或音频元素';
         return null;
     }
 
@@ -269,7 +330,9 @@
         if (video.controlsList?.contains('noplaybackrate') ||
             video.closest('[data-allow-playback-rate="false"],[data-disable-playback-rate="true"]')) return true;
         let area = controls || video.parentElement;
-        while (!area.contains(video)) area = area.parentElement;
+        while (area && !area.contains(video)) area = area.parentElement;
+        area ||= controls?.parentElement || video.parentElement;
+        if (!area) return true;
         const text = area.innerText.replace(panel.innerText, '').replace(/\s/g, '');
         if (/(?:禁止|不允许|不支持|禁用|不可|无法|不能)(?:使用|开启|设置)?倍速|倍速(?:播放)?已?(?:禁用|关闭|受限)|仅(?:限|允许|支持)原速/.test(text)) return true;
         const choices = new Set();
@@ -293,15 +356,73 @@
         const player = (root && window.videojs?.getPlayer?.(root)) || window.player;
         if (player && (player.getMediaElement?.() === video ||
             player.el?.().contains(video) || player.getContainer?.().contains(video))) {
-            const rates = player.getAvailablePlaybackRates?.() ?? player.playbackRates?.();
-            if (player.supportsPlaybackRate === false ||
-                (typeof player.supportsPlaybackRate === 'function' && !player.supportsPlaybackRate()) ||
-                (rates != null && (!Array.isArray(rates) || !rates.map(Number).includes(rate)))) return null;
-            if (typeof player.setPlaybackRate === 'function') return () => player.setPlaybackRate(rate);
-            if (typeof player.playbackRate === 'function') return () => player.playbackRate(rate);
-            return null;
+            return publicWriter(player, rate);
         }
         return playerOnly ? null : () => { video.playbackRate = rate; };
+    }
+
+    function publicWriter(player, rate) {
+        const rates = player.getAvailablePlaybackRates?.() ?? player.playbackRates?.();
+        if (player.supportsPlaybackRate === false ||
+            (typeof player.supportsPlaybackRate === 'function' && !player.supportsPlaybackRate()) ||
+            (rates != null && (!Array.isArray(rates) || !rates.map(Number).includes(rate)))) return null;
+        if (typeof player.setPlaybackRate === 'function') return () => player.setPlaybackRate(rate);
+        if (typeof player.playbackRate === 'function') return () => player.playbackRate(rate);
+        return null;
+    }
+
+    // Some slide players expose a clock and a public player but no media node.
+    let clockSample, clockRequest;
+    function estimateClock(controls, time) {
+        const now = performance.now();
+        const last = clockSample;
+        if (!last || last.controls !== controls || last.end !== time.end ||
+            last.rate !== preferred || time.now < last.pos || now - last.start > 5500) {
+            clockSample = {controls, end:time.end, pos:time.now, start:now, rate:preferred};
+            clearSample('正从控制栏估算速度…');
+            return;
+        }
+        const seconds = (now - last.start) / 1000;
+        const delta = time.now - last.pos;
+        if (seconds < 2.8) return;
+        if (delta > 5.5 * seconds + 1) {
+            clockSample = null;
+            return clearSample('进度跳转，重新估算…');
+        }
+        measured.textContent = delta ? '进度估算 ' + (delta / seconds).toFixed(1) +
+            '× · ' + seconds.toFixed(1) + ' 秒前进 ' + delta + ' 秒' : '控制栏进度未变化';
+        last.start = now;
+        last.pos = time.now;
+    }
+    function syncClockPlayer(manual) {
+        const controls = document.querySelector('.bplayer-control-wrap');
+        const time = controls && readTimes(controls.textContent);
+        if (!time) return;
+        if (!autoRate.checked) {
+            clockRequest = null;
+            rateStatus.textContent = '自动倍速已关闭';
+            return;
+        }
+        try {
+            const player = window.player;
+            const container = player?.getContainer?.() || player?.el?.();
+            if (!container?.contains(controls) || container === document.body ||
+                container === document.documentElement) return;
+            const write = publicWriter(player, preferred);
+            if (!write) return;
+            applyRate.disabled = false;
+            if (manual || !clockRequest || clockRequest.player !== player ||
+                clockRequest.controls !== controls || clockRequest.end !== time.end ||
+                clockRequest.rate !== preferred || time.now < clockRequest.pos) {
+                const request = clockRequest = {player, controls, rate:preferred, end:time.end, pos:time.now};
+                Promise.resolve(write()).then(result => {
+                    request.failed = result === false;
+                }, () => { request.failed = true; });
+            }
+            clockRequest.pos = time.now;
+            rateStatus.textContent = clockRequest.failed ? '播放器未接受调速' :
+                '已请求播放器使用 ' + preferred + '×，请核对进度估算';
+        } catch { rateStatus.textContent = '播放器接口暂不可用'; }
     }
 
     function showRate(video, message = '') {
@@ -353,9 +474,12 @@
         const video = courseVideo();
         applyRate.disabled = true;
         if (!video || video.readyState < 1 || prompt || document.hidden) {
-            rateStatus.textContent = '倍速：等待可用视频';
+            rateStatus.textContent = '倍速：' + (document.hidden ? '页面在后台' :
+                prompt ? '请先处理' + prompt : !video ? mediaHint : '等待媒体加载');
+            if (!video && !document.hidden && !prompt && apply) syncClockPlayer(manual);
             return;
         }
+        clockRequest = null;
         if (!autoRate.checked) {
             showRate(video, '（自动倍速已关闭，保留当前速度）');
             return;
