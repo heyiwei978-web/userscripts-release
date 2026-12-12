@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         华医网学习助手
 // @namespace    local.huayi.learning
-// @version      0.14.2
+// @version      0.14.3
 // @description  华医网课程播放进度、剩余时长、待学课程定位及人工确认的评价和课程导航辅助。不代答考核或修改学时。
 // @match        https://xxzpx.91huayi.com/*
 // @grant        none
@@ -20,8 +20,8 @@
         panel.appendChild(e);
         return e;
     }
-    add('strong', '华医网学习助手 V0.14.2');
-    const versionNote = add('small', '学习辅助测试版 · 0.14.2');
+    add('strong', '华医网学习助手 V0.14.3');
+    const versionNote = add('small', '学习辅助测试版 · 0.14.3');
     versionNote.style.cssText = 'display:block;color:#52657a;margin:4px 0;';
     const status = add('p', '等待播放器');
     const progress = add('p');
@@ -147,7 +147,7 @@
     selectRate.disabled = !autoRate.checked;
     autoRate.addEventListener('change', () => {
         savePreference('enabled', autoRate.checked ? '1' : '0');
-        selectRate.disabled = !autoRate.checked;
+        selectRate.disabled = lockRate.disabled = !autoRate.checked;
         const video = courseVideo();
         if (video) sessions.delete(video);
         syncRate(promptText(), true, true);
@@ -157,6 +157,20 @@
         if (!speeds.includes(rate) || rate === preferred) return;
         preferred = rate;
         savePreference('rate', String(rate));
+        syncRate(promptText(), true, true);
+    });
+    const lockLabel = add('label', ' 锁定倍速');
+    lockLabel.style.display = 'block';
+    const lockRate = document.createElement('input');
+    lockRate.type = 'checkbox';
+    lockRate.checked = readPreference('lock') !== '0';
+    lockRate.disabled = !autoRate.checked;
+    lockLabel.prepend(lockRate);
+    speedInfo.before(lockLabel);
+    lockRate.addEventListener('change', () => {
+        savePreference('lock', lockRate.checked ? '1' : '0');
+        const video = courseVideo();
+        if (video) sessions.delete(video);
         syncRate(promptText(), true, true);
     });
     const rateStatus = add('p');
@@ -170,7 +184,7 @@
     const sessions = new WeakMap();
     document.addEventListener('emptied', event => sessions.delete(event.target), true);
     // Wait for playback to advance before the first automatic write.
-    // Rebuffering, resuming and ratechange must not reapply a rejected rate.
+    // Normal mode applies once per source. Locked mode follows playback events.
     function started(video) {
         const ranges = video.played;
         for (let i = 0; i < ranges.length; i++) {
@@ -243,6 +257,43 @@
         if (event.target === courseVideo()) syncRate(promptText(), false);
     }, true);
 
+    // Keep at most one pending correction. Recheck the selected video,
+    // settings and prompts when it fires, including after source changes.
+    let correction;
+    function syncLocked(video, manual) {
+        const source = video.srcObject || video.currentSrc;
+        let state = sessions.get(video);
+        if (!state?.locked || state.source !== source || state.rate !== preferred) {
+            state = {locked:true, source, rate:preferred, next:0};
+            sessions.set(video, state);
+        }
+        if (video.playbackRate !== preferred && (manual || (!video.paused && !video.ended))) {
+            const delay = state.next - performance.now();
+            if (!manual && delay > 0) {
+                if (!correction) correction = setTimeout(() => {
+                    correction = null;
+                    if (lockRate.checked && autoRate.checked && video === courseVideo() &&
+                        sessions.get(video) === state) syncRate(promptText());
+                }, delay + 1);
+            } else {
+                // Bound event feedback when the player also changes the rate.
+                state.next = performance.now() + 150;
+                try {
+                    video.playbackRate = preferred;
+                    if (video.playbackRate !== preferred) state.next = performance.now() + 1000;
+                } catch {
+                    state.next = performance.now() + 1000;
+                }
+            }
+        }
+        applyRate.disabled = video.playbackRate === preferred;
+        showRate(video, applyRate.disabled ? '（已锁定）' :
+            video.paused ? '（开播后锁定）' : '（目标 ' + preferred + '×，尚未生效）');
+    }
+    document.addEventListener('playing', event => {
+        if (lockRate.checked && event.target === courseVideo()) syncRate(promptText());
+    }, true);
+
     function syncRate(prompt, apply = true, manual = false) {
         const video = courseVideo();
         applyRate.disabled = true;
@@ -254,13 +305,17 @@
             showRate(video, '（自动倍速已关闭，保留当前速度）');
             return;
         }
+        if (lockRate.checked && Number.isFinite(video.playbackRate)) {
+            syncLocked(video, manual);
+            return;
+        }
         if (restricted(video) || typeof video.playbackRate !== 'number') {
             showRate(video, '（倍速受限或不支持）');
             return;
         }
         const source = video.srcObject || video.currentSrc;
         let session = sessions.get(video);
-        const same = session && session.source === source && session.rate === preferred;
+        const same = session && !session.locked && session.source === source && session.rate === preferred;
         applyRate.disabled = video.playbackRate === preferred || Boolean(same && session.refused);
         if (!manual && (!session || session.source !== source) && (video.paused || !started(video))) {
             showRate(video, '（等待开始播放后应用偏好）');
