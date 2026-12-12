@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         华医网学习助手
 // @namespace    local.huayi.learning
-// @version      0.14.5
+// @version      0.14.6
 // @description  华医网课程播放进度、剩余时长、待学课程定位及人工确认的评价和课程导航辅助。不代答考核或修改学时。
 // @match        https://xxzpx.91huayi.com/*
 // @grant        none
@@ -20,8 +20,8 @@
         panel.appendChild(e);
         return e;
     }
-    add('strong', '华医网学习助手 V0.14.5');
-    const versionNote = add('small', '学习辅助测试版 · 0.14.5');
+    add('strong', '华医网学习助手 V0.14.6');
+    const versionNote = add('small', '学习辅助测试版 · 0.14.6');
     versionNote.style.cssText = 'display:block;color:#52657a;margin:4px 0;';
     const status = add('p', '等待播放器');
     const progress = add('p');
@@ -196,14 +196,39 @@
         }, true);
     }
     document.addEventListener('visibilitychange', () => clearSample());
+    // One paused element cannot establish that the entire course is paused.
+    // Sample once per panel update, independent of media events and seeks.
+    let clockWatch;
+    function checkClock(controls, time) {
+        const now = performance.now();
+        const prev = clockWatch;
+        if (!prev || prev.controls !== controls || prev.end !== time.end ||
+            time.now < prev.pos || now - prev.at > 3000 ||
+            time.now - prev.pos > 1 + (now - prev.at) * 0.0055) {
+            clockWatch = {controls, end:time.end, pos:time.now, at:now, steps:0, moved:now};
+            clockSample = null;
+            return;
+        }
+        if (time.now > prev.pos) {
+            prev.steps++;
+            prev.moved = now;
+        } else if (now - prev.moved > 2200) {
+            prev.steps = 0;
+        }
+        prev.at = now;
+        prev.pos = time.now;
+    }
     function measureSpeed(prompt) {
         const video = courseVideo();
-        if (!video && !document.hidden && !prompt) {
+        if ((!video || video.paused) && !document.hidden && !prompt) {
             const controls = document.querySelector('.bplayer-control-wrap');
             const time = controls && readTimes(controls.textContent);
-            if (time) return estimateClock(controls, time);
+            if (time) {
+                checkClock(controls, time);
+                return estimateClock(controls, time);
+            }
         }
-        clockSample = null;
+        clockSample = clockWatch = null;
         if (!video || document.hidden || video.readyState < 1) return clearSample('实测：等待视频');
         if (video.paused || video.ended) return clearSample('实测：已暂停');
         if (video.seeking) return clearSample();
@@ -288,8 +313,9 @@
         return nodes;
     }
 
-    let mediaHint = '';
+    let mediaHint = '', pausedOnly = false;
     function courseVideo() {
+        pausedOnly = false;
         const controls = document.querySelector('.bplayer-control-wrap');
         const info = {inaccessible:0, canvases:0};
         let fallback = null, paused = null;
@@ -298,8 +324,9 @@
             try {
                 const player = window.player;
                 const media = player?.getMediaElement?.();
-                const container = player?.getContainer?.();
-                if (container?.contains(controls) && media instanceof HTMLMediaElement) fallback = media;
+                const container = player?.getContainer?.() || player?.el?.();
+                if (container?.contains(controls) && container !== document.body &&
+                    container !== document.documentElement && media instanceof HTMLMediaElement) fallback = media;
             } catch { /* A public instance may still be initializing. */ }
         }
         // Prefer the closest player scope with a running track. A paused
@@ -317,6 +344,11 @@
             }
             if (selected && !selected.ended) paused ||= selected;
             if (root === document.body) break;
+        }
+        if (paused && controls && readTimes(controls.textContent)) {
+            pausedOnly = true;
+            mediaHint = '仅找到暂停的媒体节点';
+            return null;
         }
         if (paused) return paused;
         mediaHint = count ? '检测到 ' + count + ' 个媒体，未确定可用音视频' :
@@ -402,6 +434,13 @@
             clockRequest = null;
             rateStatus.textContent = '自动倍速已关闭';
             return;
+        }
+        if (pausedOnly) {
+            if (clockWatch?.controls !== controls || clockWatch.steps < 2) {
+                rateStatus.textContent = '仅找到暂停节点，正在核对课程进度';
+                return;
+            }
+            rateStatus.textContent = '课程进度在推进，未找到可调速的播放源';
         }
         try {
             const player = window.player;
