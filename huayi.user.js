@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         华医网学习助手
 // @namespace    local.huayi.learning
-// @version      0.14.11
-// @description  华医网课程进度、自动倍速与首开重试、可选自动五星评价、稍后作答和连续播放。不代答考核或修改学时。
+// @version      0.14.12
+// @description  华医网课程进度、最高 5× 播放、自动进入首个待学课程、可选自动五星评价和稍后作答。不代答考核或修改学时。
 // @match        https://xxzpx.91huayi.com/*
 // @grant        none
 // @run-at       document-start
@@ -54,8 +54,8 @@
         panel.appendChild(e);
         return e;
     }
-    add('strong', '华医网学习助手 V0.14.11');
-    const versionNote = add('small', '学习辅助测试版 · 0.14.11');
+    add('strong', '华医网学习助手 V0.14.12');
+    const versionNote = add('small', '学习辅助测试版 · 0.14.12');
     versionNote.style.cssText = 'display:block;color:#52657a;margin:4px 0;';
     const status = add('p', '等待播放器');
     const progress = add('p');
@@ -86,13 +86,21 @@
     autoNext.checked = true;
     try { autoNext.checked = localStorage.getItem('huayi.autoNext') !== '0'; } catch {}
     nextLabel.prepend(autoNext);
+    const firstLabel = add('label', ' 自动进入首个待学课程');
+    firstLabel.style.display = 'block';
+    const autoFirst = document.createElement('input');
+    autoFirst.type = 'checkbox';
+    autoFirst.checked = true;
+    try { autoFirst.checked = localStorage.getItem('huayi.autoFirst') !== '0'; } catch {}
+    autoFirst.disabled = !autoNext.checked;
+    firstLabel.prepend(autoFirst);
     const queueInfo = add('p');
     queueInfo.style.cssText = 'margin:5px 0;line-height:1.5;color:#075e83;';
     const cancelNext = add('button', '取消本次切课');
     cancelNext.type = 'button';
     cancelNext.hidden = true;
     cancelNext.style.cssText = speedLocate.style.cssText;
-    count.before(nextLabel, queueInfo, cancelNext);
+    count.before(nextLabel, firstLabel, queueInfo, cancelNext);
 
     const ratingsBox = add('div');
     ratingsBox.style.cssText = 'display:none;border-top:1px solid #ccc;margin-top:8px;padding-top:8px;';
@@ -207,18 +215,19 @@
         catch { /* Keep using the in-page selection when storage is blocked. */ }
     }
     const speeds = [1, 1.25, 1.5, 1.75, 2, 5];
-    // Existing users may have selected 5× to test a player capped at 2×.
-    // Migrate once on a playlist; later explicit preferences always win.
-    let playlistInitialized = readPreference('playlistInitialized') === '1';
+    // Upgrade the old course default once. Later choices, including 2×,
+    // remain explicit user preferences. Leave non-course videos alone.
+    let courseRateInitialized = readPreference('courseFive') === '1';
     function initializePlaylistRate() {
-        if (playlistInitialized || !autoNext.checked || !autoRate.checked ||
-            !document.querySelector('.lessonList .listItem')) return;
-        playlistInitialized = true;
-        savePreference('playlistInitialized', '1');
-        if (preferred !== 5) return;
-        preferred = 2;
-        selectRate.value = '2';
-        savePreference('rate', '2');
+        if (courseRateInitialized || !autoRate.checked ||
+            (!document.querySelector('.lessonList .listItem') && !window.BPlayer &&
+                !window.bplayer?.setSpeed && !window.player?.setSpeed)) return;
+        courseRateInitialized = true;
+        savePreference('courseFive', '1');
+        if (preferred !== 2) return;
+        preferred = 5;
+        selectRate.value = '5';
+        savePreference('rate', '5');
     }
     const savedRate = Number(readPreference('rate'));
     let preferred = speeds.includes(savedRate) ? savedRate : 2;
@@ -245,8 +254,8 @@
     selectRate.addEventListener('change', () => {
         const rate = Number(selectRate.value);
         if (!speeds.includes(rate) || rate === preferred) return;
-        playlistInitialized = true;
-        savePreference('playlistInitialized', '1');
+        courseRateInitialized = true;
+        savePreference('courseFive', '1');
         preferred = rate;
         savePreference('rate', String(rate));
         syncRate(promptText(), true, true);
@@ -579,11 +588,53 @@
             (typeof player.supportsPlaybackRate === 'function' && !player.supportsPlaybackRate()) ||
             area.closest('[data-allow-playback-rate=false],[data-disable-playback-rate=true]') ||
             area.querySelector('[controlslist~=noplaybackrate],.bplayer-speed-control:is(.disabled,[aria-disabled=true])')) return 0;
-        // Both supported web SDK builds cap setSpeed at 2×. Keep the menu
-        // visibility and the site's rate list intact.
-        const rates = player.getAvailablePlaybackRates?.() ?? player.options?.rateList ?? player.rateList ?? speeds;
-        if (!Array.isArray(rates)) return 0;
-        return Math.max(0,...rates.map(Number).filter(n => n <= Math.min(preferred,2) && (n > 1 || n === preferred)));
+        const declared = player.getAvailablePlaybackRates?.();
+        const list = declared ?? player.options?.rateList ?? player.rateList;
+        if (list != null && !Array.isArray(list)) return 0;
+        const rates = (list ?? speeds).map(Number);
+        if (preferred === 5 && list && rates.includes(5)) return 5;
+        if (preferred === 5 && !declared && rates.includes(2) &&
+            Array.isArray(player.options?.rateList) && fiveTrack(player)) return 5;
+        return Math.max(0,...rates.filter(n => n <= Math.min(preferred,2) && (n > 1 || n === preferred)));
+    }
+    // The SDK setter clamps to 2×. Use the linked media's standard rate
+    // for the optional 5× setting, keeping the original menu list reversible.
+    let fiveSession;
+    function fiveTrack(player) {
+        const track = player.video;
+        if (!track || typeof track.playbackRate !== 'number' || track.ended || track.error ||
+            track.controlsList?.contains('noplaybackrate')) return null;
+        return track;
+    }
+    function releaseFive() {
+        const session = fiveSession;
+        if (!session) return;
+        fiveSession = null;
+        const {options, original, extended, tracks} = session;
+        try { if (options.rateList === extended) options.rateList = original; } catch {}
+        for (const {track, rate} of tracks) {
+            try { if (track.playbackRate === 5) track.playbackRate = rate; } catch {}
+        }
+    }
+    window.addEventListener('pagehide', releaseFive);
+    function applyFive(player) {
+        const track = fiveTrack(player);
+        if (!track) return false;
+        if (!fiveSession || fiveSession.player !== player || fiveSession.track !== track ||
+            fiveSession.options !== player.options || player.options.rateList !== fiveSession.extended) {
+            releaseFive();
+            const options = player.options;
+            const original = options.rateList;
+            const extended = original.includes(5) ? original : [...original,5];
+            const tracks = [track];
+            if (options.showAudioMode && player.audio && player.audio !== track &&
+                typeof player.audio.playbackRate === 'number') tracks.push(player.audio);
+            fiveSession = {player, track, options, original, extended,
+                tracks:tracks.map(track => ({track, rate:track.playbackRate}))};
+            if (extended !== original) options.rateList = extended;
+        }
+        for (const item of fiveSession.tracks) item.track.playbackRate = 5;
+        return fiveSession.tracks.every(item => item.track.playbackRate === 5);
     }
     function sendClockRate(request, write) {
         request.pending = true;
@@ -626,10 +677,22 @@
                 if (!manual && !nativePlayer && (clockWatch?.controls !== controls || clockWatch.steps < 2)) return;
                 rate = bPlayerRate(bjy, controls);
                 if (!rate) {
+                    releaseFive();
                     rateStatus.textContent = '百家云未提供可用倍速档位';
                     return;
                 }
-                write = () => bjy.setSpeed(rate);
+                if (rate === 5 && !manual && time.now === 0) {
+                    rateStatus.textContent = '百家云 5× 等待播放进度';
+                    return;
+                }
+                if (fiveSession && (rate !== 5 || fiveSession.player !== bjy)) releaseFive();
+                write = () => {
+                    if (rate !== 5 || !fiveTrack(bjy) || !Array.isArray(bjy.options?.rateList)) return bjy.setSpeed(rate);
+                    try { if (applyFive(bjy)) return true; } catch { /* Read-only list or media. */ }
+                    releaseFive();
+                    clockRequest.fallback = true;
+                    return bjy.setSpeed(2);
+                };
             } else {
                 const container = player?.getContainer?.() || player?.el?.();
                 if (!container?.contains(controls) || container === document.body ||
@@ -640,8 +703,9 @@
             applyRate.disabled = false;
             if (manual || !clockRequest || clockRequest.player !== player ||
                 clockRequest.controls !== controls || clockRequest.end !== time.end ||
-                clockRequest.rate !== rate || time.now < clockRequest.pos) {
-                clockRequest = {player, controls, rate, bjy:Boolean(bjy), end:time.end, pos:time.now};
+                clockRequest.rate !== rate || time.now < clockRequest.pos ||
+                (rate === 5 && bjy && clockRequest.track !== bjy.video)) {
+                clockRequest = {player, controls, rate, track:bjy?.video, bjy:Boolean(bjy), end:time.end, pos:time.now};
                 sendClockRate(clockRequest, write);
             }
             const request = clockRequest;
@@ -656,13 +720,26 @@
             }
             // A reported speed can be stale after initialization. Only a fresh
             // advancing time sample can trigger one retry in locked mode.
+            if (request.fallback) rate = 2;
             const slow = measuredRate > 0 && measuredRate < rate * 0.83;
             if (slow && lockRate.checked && !request.retried && !request.pending &&
                 (nativePlayer || (clockWatch && clockWatch.moved === clockWatch.at)) && time.now < time.end) {
                 request.retried = true;
                 sendClockRate(request, write);
             }
-            const label = '百家云 ' + rate + '×';
+            if (!slow) request.slowSamples = 0;
+            if (rate === 5 && slow && request.retried && !request.pending && fiveSession &&
+                request.lastSample !== (nativePlayer ? sample?.now : clockSample?.start)) {
+                request.lastSample = nativePlayer ? sample?.now : clockSample?.start;
+                request.slowSamples = (request.slowSamples || 0) + 1;
+            }
+            if (rate === 5 && request.slowSamples >= 2 && fiveSession) {
+                releaseFive();
+                request.fallback = true;
+                rate = 2;
+                sendClockRate(request, () => bjy.setSpeed(2));
+            }
+            const label = '百家云 ' + rate + '×' + (preferred === 5 && rate < 5 ? '（5× 不可用）' : '');
             rateStatus.textContent = !measuredRate ? label + (request.retried ? ' 已重试，等待测速' : ' 已请求，等待测速') :
                 slow ? label + ' 未生效，进度约 ' + measuredRate.toFixed(1) + '×' :
                 label + (nativePlayer ? '，以实测为准' : '，以进度估算为准');
@@ -716,6 +793,7 @@
 
     function syncRate(prompt, apply = true, manual = false) {
         bPlayerDetected = false;
+        if (fiveSession && (!autoRate.checked || preferred !== 5 || fiveSession.track.ended)) releaseFive();
         const video = courseVideo();
         applyRate.disabled = true;
         if (!video || video.readyState < 1 || prompt || document.hidden) {
@@ -1319,8 +1397,9 @@
         const player = document.querySelector('.bplayer-control-wrap');
         return player && readTimes(player.textContent);
     }
-    // Only a transition observed on this page can arm the countdown.
-    // Loading an already-finished lesson or waiting for a slow click cannot loop.
+    // The first-pending mode can also resume a finished page. Remember the
+    // lessons already left in this automatic chain while the site updates its list.
+    const leftLessons = new Set();
     let watchedEnd = null;
     let countdown = null;
     let advanceResult = '';
@@ -1336,8 +1415,13 @@
     cancelNext.addEventListener('click', () => finishAdvance('已取消本次切课。'));
     autoNext.addEventListener('change', () => {
         try { localStorage.setItem('huayi.autoNext', autoNext.checked ? '1' : '0'); } catch {}
+        autoFirst.disabled = !autoNext.checked;
         if (!autoNext.checked) clearStart();
         stopCountdown(autoNext.checked ? '已开启连续播放' : '已关闭连续播放');
+    });
+    autoFirst.addEventListener('change', () => {
+        try { localStorage.setItem('huayi.autoFirst', autoFirst.checked ? '1' : '0'); } catch {}
+        stopCountdown('');
     });
     document.addEventListener('visibilitychange', () => stopCountdown(''));
 
@@ -1361,12 +1445,13 @@
         if (stored?.until > Date.now() && typeof stored.name === 'string') {
             startRequest = stored;
             lastOpened = stored.name;
+            if (Array.isArray(stored.left)) stored.left.forEach(name => leftLessons.add(name));
         }
     } catch { clearStart(); }
     function requestStart(name) {
         lastOpened = name;
         startHint = '';
-        startRequest = {name, until:Date.now() + 25000};
+        startRequest = {name, left:[...leftLessons], until:Date.now() + 25000};
         try { sessionStorage.setItem(startKey, JSON.stringify(startRequest)); } catch {}
     }
     function startNext(time, block) {
@@ -1400,7 +1485,7 @@
                 /^\s*当前位置[：:]/.test(el.textContent) && /[>›]/.test(el.textContent) && visible(el));
         return crumb?.innerText.split(/[>›/]/).pop().trim();
     }
-    function nextLesson(rows) {
+    function nextLesson(rows, first = false) {
         const lists = Array.from(document.querySelectorAll('.lessonList')).filter(visible);
         if (lists.length !== 1) return null;
         const items = Array.from(lists[0].querySelectorAll('.listItem'));
@@ -1413,6 +1498,14 @@
             if (title) index = items.findIndex(item => lessonTitle(item) === title);
         }
         if (index === -1 && lastOpened) index = items.findIndex(item => lessonTitle(item) === lastOpened);
+        if (first) {
+            const here = breadcrumbLesson();
+            return items.find((item,i) => {
+                if (i === index || !rows.includes(item) || !visible(item)) return false;
+                const name = lessonTitle(item);
+                return name !== here && name !== lastOpened && !leftLessons.has(name);
+            }) || null;
+        }
         // Some directories list only the remaining lessons and omit the active one.
         return items.slice(index + 1).find(row => rows.includes(row) && visible(row)) || null;
     }
@@ -1429,6 +1522,18 @@
         row.scrollIntoView({block:'nearest'});
         (target || row).click();
     }
+    function eligibleLesson(row, name) {
+        return name && name !== '请查看右侧目录' && !row.matches('.locked,.disabled,[aria-disabled=true],[inert]') &&
+            !/^(课后作业|随堂测验|考试|考核|身份验证)/.test(name);
+    }
+    function enterPending(row, name) {
+        const active = document.querySelector('.lessonList .listItem:is(.active,.current,.playing,.selected,[aria-current=true],[aria-current=page])');
+        const here = (active && lessonTitle(active)) || breadcrumbLesson() || lastOpened;
+        if (here) leftLessons.add(here);
+        finishAdvance('已请求进入：' + name + '。如未跳转，请点击目录。');
+        requestStart(name);
+        openLesson(row, name);
+    }
     function updateAdvance(time, rows, prompt) {
         if (time && time.now < time.end) {
             watchedEnd = time.end;
@@ -1444,14 +1549,18 @@
         startNext(time, block);
         if (block) return stopCountdown('连播等待处理：' + block);
         if (advanceResult) return stopCountdown(advanceResult);
-        if (startHint && time.now < time.end) return stopCountdown(startHint);
-        const row = nextLesson(rows);
-        if (!row) return stopCountdown(rows.length ? '没有下一节待学课程或目录不明确。' : '当前目录没有待学课程。');
+        const first = autoFirst.checked;
+        const row = nextLesson(rows, first);
+        const playHint = time.now < time.end ? startHint : '';
+        if (!row) {
+            const endHint = rows.length ? '没有下一节待学课程或目录不明确。' : '当前目录没有待学课程。';
+            return stopCountdown(playHint + endHint);
+        }
+        if (playHint) return stopCountdown(playHint);
         const name = lessonTitle(row);
-        if (!name || name === '请查看右侧目录' || row.matches('.locked,.disabled,[aria-disabled=true],[inert]') ||
-            /^(课后作业|随堂测验|考试|考核|身份验证)/.test(name)) return stopCountdown('下一项需要手动处理。');
-        if (time.now < time.end) return stopCountdown('下一节：' + name);
-        if (watchedEnd !== time.end) return stopCountdown('未检测到本节播放过程，请手动切课。');
+        if (!eligibleLesson(row, name)) return stopCountdown('下一项需要手动处理。');
+        if (time.now < time.end) return stopCountdown((first ? '首个待学课程：' : '下一节：') + name);
+        if (watchedEnd !== time.end && (!first || startRequest)) return stopCountdown('未检测到本节播放过程，请手动切课。');
         const now = performance.now();
         if (!countdown || countdown.row !== row || countdown.name !== name || countdown.url !== location.href) {
             countdown = {row, name, url:location.href, until:now + 5000};
@@ -1463,13 +1572,17 @@
             return;
         }
         // All conditions and the target above are re-evaluated on every tick.
-        finishAdvance('已请求进入：' + name + '。如未跳转，请点击目录。');
-        requestStart(name);
-        openLesson(row, name);
+        enterPending(row, name);
     }
     go.addEventListener('click', e => {
         if (!e.isTrusted || document.hidden || promptText()) return;
         const time = snapshot();
+        if (autoNext.checked && autoFirst.checked) {
+            if (!time || time.now < time.end || navigationBlocked(promptText()) || advanceResult) return;
+            const target = nextLesson(pending(), true);
+            if (target && eligibleLesson(target, lessonTitle(target))) enterPending(target, lessonTitle(target));
+            return;
+        }
         const row = pending()[0];
         if (!time || time.now < time.end || !row) return;
         const name = label(row);
@@ -1500,8 +1613,9 @@
         retryMissingMenu(time, prompt);
         const homeworkHint = updateHomework(prompt, time);
         locate.disabled = !rows.length || Boolean(prompt);
-        go.textContent = '确认后进入首个待学课程';
-        go.disabled = !finished || Boolean(prompt) || !rows.length;
+        const first = autoNext.checked && autoFirst.checked;
+        go.textContent = first ? '立即进入首个待学课程' : '确认后进入首个待学课程';
+        go.disabled = !finished || Boolean(prompt) || !rows.length || (first && !countdown);
         go.style.opacity = go.disabled ? '0.5' : '1';
         if (prompt !== lastPrompt || finished !== lastFinished) {
             document.title = prompt ? '【待处理' + prompt + '】' + originalTitle : finished ? '【视频到达末尾】' + originalTitle : originalTitle;
