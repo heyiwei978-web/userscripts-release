@@ -1,14 +1,48 @@
 // ==UserScript==
 // @name         华医网学习助手
 // @namespace    local.huayi.learning
-// @version      0.14.10
+// @version      0.14.11
 // @description  华医网课程进度、自动倍速与首开重试、可选自动五星评价、稍后作答和连续播放。不代答考核或修改学时。
 // @match        https://xxzpx.91huayi.com/*
 // @grant        none
-// @run-at       document-idle
+// @run-at       document-start
 // @noframes
 // ==/UserScript==
-(function () {
+(function (mount) {
+    'use strict';
+    if (document.getElementById('huayi-helper-v013')) return;
+    // Some SDK builds have no BPlayer.instances and the page keeps its
+    // instance local. Observe construction after the SDK script loads, before
+    // the course creates a player. Preserve arguments, prototypes and options.
+    const byContainer = new WeakMap();
+    let observed;
+    function observeSDK() {
+        try {
+            const Player = window.BPlayer;
+            if (typeof Player !== 'function' || Player === observed || Player.instances ||
+                typeof Player.prototype?.setSpeed !== 'function') return;
+            const wrapper = new Proxy(Player, {
+                construct(Target, args, newTarget) {
+                    const player = Reflect.construct(Target, args, newTarget === wrapper ? Target : newTarget);
+                    try {
+                        const container = args[0]?.container;
+                        if (container instanceof Element) byContainer.set(container, player);
+                    } catch { /* Never interrupt the site's initialization. */ }
+                    return player;
+                }
+            });
+            window.BPlayer = wrapper;
+            observed = wrapper;
+        } catch { /* A read-only SDK can still expose an instance or a menu. */ }
+    }
+    document.addEventListener('load', e => {
+        if (e.target instanceof HTMLScriptElement) observeSDK();
+    }, true);
+    observeSDK();
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', () => mount(byContainer), {once:true});
+    } else mount(byContainer);
+})(function (byContainer) {
     'use strict';
     if (document.getElementById('huayi-helper-v013')) return;
     const panel = document.createElement('div');
@@ -20,8 +54,8 @@
         panel.appendChild(e);
         return e;
     }
-    add('strong', '华医网学习助手 V0.14.10');
-    const versionNote = add('small', '学习辅助测试版 · 0.14.10');
+    add('strong', '华医网学习助手 V0.14.11');
+    const versionNote = add('small', '学习辅助测试版 · 0.14.11');
     versionNote.style.cssText = 'display:block;color:#52657a;margin:4px 0;';
     const status = add('p', '等待播放器');
     const progress = add('p');
@@ -499,7 +533,75 @@
         last.start = now;
         last.pos = time.now;
     }
-    function syncClockPlayer(manual) {
+    // BPlayer's public API uses setSpeed, speed and a clock in seconds.
+    // Prefer an exact container. A global without a container must also
+    // match the one running course clock and be unambiguous.
+    const playerClocks = new WeakMap();
+    function findBPlayer(controls, time) {
+        try { return matchBPlayer(controls, time); }
+        catch { return null; }
+    }
+    function matchBPlayer(controls, time) {
+        const candidates = new Set([window.bplayer, window.bPlayer, window.player]);
+        try { if (typeof bplayer !== 'undefined') candidates.add(bplayer); } catch {}
+        for (let el = controls; el && el !== document.body; el = el.parentElement) {
+            const player = byContainer.get(el);
+            if (player) candidates.add(player);
+        }
+        const registry = window.BPlayer?.instances;
+        if (registry) Object.values(registry).forEach(player => candidates.add(player));
+        const tied = [], timed = [];
+        for (const player of candidates) {
+            try {
+                if (typeof player?.setSpeed !== 'function' || player.paused === true) continue;
+                const container = player.container || player.options?.container || player.getContainer?.();
+                if (container) {
+                    if (container !== document.body && container !== document.documentElement &&
+                        container.contains?.(controls)) tied.push(player);
+                } else if (player.paused === false && Number.isFinite(player.speed)) {
+                    const pos = player.currentTime;
+                    const previous = playerClocks.get(player);
+                    playerClocks.set(player, {controls, pos, now:time.now});
+                    // Streamed WebM can report an infinite duration. Require
+                    // two advancing, synchronised readings when no host is known.
+                    if (Number.isFinite(player.duration) && Math.abs(player.duration - time.end) >= 2) continue;
+                    if (previous?.controls === controls && time.now > previous.now && pos > previous.pos &&
+                        Math.abs(pos - time.now) < 2 && Math.abs(previous.pos - previous.now) < 2) timed.push(player);
+                }
+            } catch { /* Ignore an instance being destroyed during a lesson change. */ }
+        }
+        if (tied.length) return tied.length === 1 ? tied[0] : null;
+        return timed.length === 1 && document.querySelectorAll('.bplayer-control-wrap').length === 1 ? timed[0] : null;
+    }
+    function bPlayerRate(player, controls) {
+        const area = player.container || player.options?.container || controls.parentElement;
+        if (explicitSpeedLimit(area) || player.supportsPlaybackRate === false ||
+            (typeof player.supportsPlaybackRate === 'function' && !player.supportsPlaybackRate()) ||
+            area.closest('[data-allow-playback-rate=false],[data-disable-playback-rate=true]') ||
+            area.querySelector('[controlslist~=noplaybackrate],.bplayer-speed-control:is(.disabled,[aria-disabled=true])')) return 0;
+        // Both supported web SDK builds cap setSpeed at 2×. Keep the menu
+        // visibility and the site's rate list intact.
+        const rates = player.getAvailablePlaybackRates?.() ?? player.options?.rateList ?? player.rateList ?? speeds;
+        if (!Array.isArray(rates)) return 0;
+        return Math.max(0,...rates.map(Number).filter(n => n <= Math.min(preferred,2) && (n > 1 || n === preferred)));
+    }
+    function sendClockRate(request, write) {
+        request.pending = true;
+        if (request.bjy) {
+            clockSample = null;
+            clearSample('正在核实百家云播放进度…');
+        }
+        try {
+            Promise.resolve(write()).then(result => {
+                request.failed = result === false;
+            }, () => { request.failed = true; }).finally(() => { request.pending = false; });
+        } catch {
+            request.failed = true;
+            request.pending = false;
+        }
+    }
+    let bPlayerDetected = false;
+    function syncClockPlayer(manual, nativePlayer = null) {
         const controls = document.querySelector('.bplayer-control-wrap');
         const time = controls && readTimes(controls.textContent);
         if (!time) return;
@@ -508,6 +610,8 @@
             rateStatus.textContent = '自动倍速已关闭';
             return;
         }
+        const bjy = nativePlayer || findBPlayer(controls, time);
+        bPlayerDetected = Boolean(bjy);
         if (pausedOnly && !manual) {
             if (clockWatch?.controls !== controls || clockWatch.steps < 2) {
                 rateStatus.textContent = '仅找到暂停节点，正在核对课程进度';
@@ -516,24 +620,52 @@
             rateStatus.textContent = '课程进度在推进，未找到可调速的播放源';
         }
         try {
-            const player = window.player;
-            const container = player?.getContainer?.() || player?.el?.();
-            if (!container?.contains(controls) || container === document.body ||
-                container === document.documentElement) return useSpeedMenu(controls, time, manual);
-            const write = publicWriter(player, preferred);
-            if (!write) return useSpeedMenu(controls, time, manual);
+            const player = bjy || window.player;
+            let rate = preferred, write;
+            if (bjy) {
+                if (!manual && !nativePlayer && (clockWatch?.controls !== controls || clockWatch.steps < 2)) return;
+                rate = bPlayerRate(bjy, controls);
+                if (!rate) {
+                    rateStatus.textContent = '百家云未提供可用倍速档位';
+                    return;
+                }
+                write = () => bjy.setSpeed(rate);
+            } else {
+                const container = player?.getContainer?.() || player?.el?.();
+                if (!container?.contains(controls) || container === document.body ||
+                    container === document.documentElement) return useSpeedMenu(controls, time, manual);
+                write = publicWriter(player, rate);
+                if (!write) return useSpeedMenu(controls, time, manual);
+            }
             applyRate.disabled = false;
             if (manual || !clockRequest || clockRequest.player !== player ||
                 clockRequest.controls !== controls || clockRequest.end !== time.end ||
-                clockRequest.rate !== preferred || time.now < clockRequest.pos) {
-                const request = clockRequest = {player, controls, rate:preferred, end:time.end, pos:time.now};
-                Promise.resolve(write()).then(result => {
-                    request.failed = result === false;
-                }, () => { request.failed = true; });
+                clockRequest.rate !== rate || time.now < clockRequest.pos) {
+                clockRequest = {player, controls, rate, bjy:Boolean(bjy), end:time.end, pos:time.now};
+                sendClockRate(clockRequest, write);
             }
-            clockRequest.pos = time.now;
-            rateStatus.textContent = clockRequest.failed ? '播放器未接受调速' :
-                '已请求播放器使用 ' + preferred + '×，请核对进度估算';
+            const request = clockRequest;
+            request.pos = time.now;
+            if (request.failed) {
+                rateStatus.textContent = '播放器未接受调速';
+                return;
+            }
+            if (!bjy) {
+                rateStatus.textContent = '已请求播放器使用 ' + rate + '×，请核对进度估算';
+                return;
+            }
+            // A reported speed can be stale after initialization. Only a fresh
+            // advancing time sample can trigger one retry in locked mode.
+            const slow = measuredRate > 0 && measuredRate < rate * 0.83;
+            if (slow && lockRate.checked && !request.retried && !request.pending &&
+                (nativePlayer || (clockWatch && clockWatch.moved === clockWatch.at)) && time.now < time.end) {
+                request.retried = true;
+                sendClockRate(request, write);
+            }
+            const label = '百家云 ' + rate + '×';
+            rateStatus.textContent = !measuredRate ? label + (request.retried ? ' 已重试，等待测速' : ' 已请求，等待测速') :
+                slow ? label + ' 未生效，进度约 ' + measuredRate.toFixed(1) + '×' :
+                label + (nativePlayer ? '，以实测为准' : '，以进度估算为准');
         } catch { rateStatus.textContent = '播放器接口暂不可用'; }
     }
 
@@ -583,12 +715,29 @@
     }, true);
 
     function syncRate(prompt, apply = true, manual = false) {
+        bPlayerDetected = false;
         const video = courseVideo();
         applyRate.disabled = true;
         if (!video || video.readyState < 1 || prompt || document.hidden) {
             rateStatus.textContent = '倍速：' + (document.hidden ? '页面在后台' :
                 prompt ? '请先处理' + prompt : !video ? mediaHint : '等待媒体加载');
             if (!video && !document.hidden && !prompt && apply) syncClockPlayer(manual);
+            return;
+        }
+        // Keep the SDK's speed value and its own menu aligned with the
+        // media when it exposes the exact active video or audio node.
+        const controls = document.querySelector('.bplayer-control-wrap');
+        const time = controls && readTimes(controls.textContent);
+        const bjy = autoRate.checked && time && findBPlayer(controls, time);
+        if (bjy && (bjy.video === video || bjy.audio === video)) {
+            if (!manual && !started(video)) {
+                showRate(video, '（等待开始播放后应用偏好）');
+                return;
+            }
+            if (apply) {
+                sessions.set(video, {source:video.srcObject || video.currentSrc});
+                syncClockPlayer(manual, bjy);
+            }
             return;
         }
         menuAttempt = clockRequest = null;
@@ -768,7 +917,7 @@
             !autoRetry.checked || preferred <= 1 || !watch || watch.steps < 3 ||
             watch.moved !== watch.at || measuredRate <= 0 || measuredRate > 1.2 ||
             document.hidden || hasDraft || navigationBlocked(prompt) || !applyRate.disabled ||
-            menuAttempt || clockRequest || !speedLocate.disabled ||
+            bPlayerDetected || menuAttempt || clockRequest || !speedLocate.disabled ||
             !document.querySelector('.lessonList .listItem')) return cancelRetry();
         const area = watch.controls.parentElement;
         if (!area || explicitSpeedLimit(area) || window.player?.supportsPlaybackRate === false ||
@@ -1380,4 +1529,4 @@
     }
     setInterval(update, 1000);
     update();
-})();
+});
