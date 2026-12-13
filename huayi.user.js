@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         华医网学习助手
 // @namespace    local.huayi.learning
-// @version      0.14.9
-// @description  华医网课程播放进度、剩余时长、待学课程定位、可选自动五星评价和连续播放。不代答考核或修改学时。
+// @version      0.14.10
+// @description  华医网课程进度、自动倍速与首开重试、可选自动五星评价、稍后作答和连续播放。不代答考核或修改学时。
 // @match        https://xxzpx.91huayi.com/*
 // @grant        none
 // @run-at       document-idle
@@ -20,8 +20,8 @@
         panel.appendChild(e);
         return e;
     }
-    add('strong', '华医网学习助手 V0.14.9');
-    const versionNote = add('small', '学习辅助测试版 · 0.14.9');
+    add('strong', '华医网学习助手 V0.14.10');
+    const versionNote = add('small', '学习辅助测试版 · 0.14.10');
     versionNote.style.cssText = 'display:block;color:#52657a;margin:4px 0;';
     const status = add('p', '等待播放器');
     const progress = add('p');
@@ -426,6 +426,10 @@
         return null;
     }
 
+    function explicitSpeedLimit(area) {
+        const text = area.innerText.replace(panel.innerText, '').replace(/\s/g, '');
+        return /(?:禁止|不允许|不支持|禁用|不可|无法|不能)(?:使用|开启|设置)?倍速|倍速(?:播放)?已?(?:禁用|关闭|受限)|仅(?:限|允许|支持)原速/.test(text);
+    }
     function restricted(video) {
         const controls = document.querySelector('.bplayer-control-wrap');
         if (video.controlsList?.contains('noplaybackrate') ||
@@ -434,8 +438,7 @@
         while (area && !area.contains(video)) area = area.parentElement;
         area ||= controls?.parentElement || video.parentElement;
         if (!area) return true;
-        const text = area.innerText.replace(panel.innerText, '').replace(/\s/g, '');
-        if (/(?:禁止|不允许|不支持|禁用|不可|无法|不能)(?:使用|开启|设置)?倍速|倍速(?:播放)?已?(?:禁用|关闭|受限)|仅(?:限|允许|支持)原速/.test(text)) return true;
+        if (explicitSpeedLimit(area)) return true;
         const choices = new Set();
         let hasMenu = false;
         for (const el of area.querySelectorAll('button,a,span,li,div,[role=button],[role=option]')) {
@@ -733,6 +736,67 @@
         if (!target || prompt) delete speedInfo.dataset.located;
         speedInfo.textContent = target ? (speedInfo.dataset.located ? '已定位原生倍速入口，请在播放器中选择。' : '倍速：检测到可见原生入口（' + target.textContent.trim() + '）') : '未发现原生倍速入口，以上方实测为准。';
     }
+    const retryLabel = add('label', ' 首次无倍速时刷新一次');
+    retryLabel.style.display = 'block';
+    const autoRetry = document.createElement('input');
+    autoRetry.type = 'checkbox';
+    autoRetry.checked = readPreference('retry') !== '0';
+    retryLabel.prepend(autoRetry);
+    lockLabel.after(retryLabel);
+    const retryInfo = add('div');
+    retryInfo.style.color = '#ad4200';
+    measured.after(retryInfo);
+    let retryPlan = null;
+    let hasDraft = false;
+    document.addEventListener('input', event => {
+        if (!panel.contains(event.target) &&
+            event.target.matches('textarea,input:not([type=range]),[contenteditable]')) hasDraft = true;
+    }, true);
+    function cancelRetry(message = '') {
+        retryPlan = null;
+        retryInfo.textContent = message;
+    }
+    autoRetry.addEventListener('change', () => {
+        savePreference('retry', autoRetry.checked ? '1' : '0');
+        cancelRetry();
+    });
+    function retryMissingMenu(time, prompt) {
+        // Wait for the actual course clock. Never reload a paused or finished page,
+        // an editable form, or a player already exposing a speed interface.
+        const watch = clockWatch;
+        if (!time || time.now > 60 || time.end - time.now < 15 || !autoRate.checked ||
+            !autoRetry.checked || preferred <= 1 || !watch || watch.steps < 3 ||
+            watch.moved !== watch.at || measuredRate <= 0 || measuredRate > 1.2 ||
+            document.hidden || hasDraft || navigationBlocked(prompt) || !applyRate.disabled ||
+            menuAttempt || clockRequest || !speedLocate.disabled ||
+            !document.querySelector('.lessonList .listItem')) return cancelRetry();
+        const area = watch.controls.parentElement;
+        if (!area || explicitSpeedLimit(area) || window.player?.supportsPlaybackRate === false ||
+            area.querySelector('[controlslist~=noplaybackrate],[data-allow-playback-rate=false],[data-disable-playback-rate=true]') ||
+            /倍速|播放速度|playback rate/i.test(watch.controls.textContent)) return cancelRetry();
+        const current = document.querySelector('.lessonList .listItem:is(.active,.current,.playing,[aria-current=true])');
+        const name = breadcrumbLesson() || (current && lessonTitle(current));
+        if (!name) return cancelRetry();
+        // Tab-local marker survives a reload even if the site rotates its URL.
+        const key = 'huayi.speed.retry.' + time.end + '.' + name;
+        try {
+            if (sessionStorage.getItem(key)) return cancelRetry('本节已刷新一次，仍无倍速入口，继续按实际速度播放。');
+            const now = performance.now();
+            if (retryPlan?.key !== key || retryPlan.watch !== watch || retryPlan.url !== location.href) {
+                retryPlan = {key, watch, url:location.href, until:now + 3000};
+            }
+            const left = Math.ceil((retryPlan.until - now) / 1000);
+            if (left > 0) {
+                retryInfo.textContent = '未加载倍速菜单，' + left + ' 秒后刷新本节。取消勾选可停止。';
+                return;
+            }
+            sessionStorage.setItem(key, '1');
+            if (sessionStorage.getItem(key) !== '1') return cancelRetry();
+        } catch { return cancelRetry('无法保存重试状态，已取消自动刷新。'); }
+        cancelRetry();
+        if (autoNext.checked) requestStart(name);
+        location.reload();
+    }
     function promptText() {
         const checks = /(?:请|需要|进行|完成|开始|参加|前往|通过).{0,14}(?:身份验证|人脸识别|人脸验证|活体检测|随堂测验|随堂测试|随堂练习|课中答题|课后测试|考试|考核|验证码|签到)/;
         const phrases = [
@@ -750,6 +814,66 @@
             return t.includes(phrases[0]) ? '评价' : '作业';
         }
         return '';
+    }
+    const deferLabel = add('label', ' 自动稍后作答');
+    deferLabel.style.display = 'block';
+    const autoDefer = document.createElement('input');
+    autoDefer.type = 'checkbox';
+    autoDefer.checked = true;
+    try { autoDefer.checked = localStorage.getItem('huayi.homework.defer') !== '0'; } catch {}
+    deferLabel.prepend(autoDefer);
+    ratingsBox.before(deferLabel);
+    let pendingDefer = null;
+    let deferred = false;
+    autoDefer.addEventListener('change', () => {
+        pendingDefer = null;
+        try { localStorage.setItem('huayi.homework.defer', autoDefer.checked ? '1' : '0'); } catch {}
+    });
+    function deferButton() {
+        // Only the optional end-of-lesson question, never a quiz or its close icon.
+        const phrase = '本课程还有课后作业未完成';
+        const hits = Array.from(document.querySelectorAll('p,span,div,h2,h3,strong')).filter(el =>
+            !panel.contains(el) && el.textContent.includes(phrase) && visible(el) &&
+            !Array.from(el.children).some(child => child.textContent.includes(phrase)));
+        if (hits.length !== 1) return null;
+        const textOf = el => (el.innerText || '').replace(panel.innerText, '').trim();
+        const caption = el => (el.value || el.innerText || '').trim();
+        for (let box = hits[0]; box && box !== document.body; box = box.parentElement) {
+            const text = textOf(box);
+            if (text.length > 180 || /必做|必须|不可|不能|无法|考试|考核|验证|测验|签到/.test(text)) return null;
+            if (text.includes('是否前往作答')) {
+                const actions = Array.from(box.querySelectorAll('button,a,input[type=button],[role=button],div,span'))
+                    .filter(el => !panel.contains(el) && !el.childElementCount && visible(el));
+                const later = actions.filter(el => /^(稍后作答|稍后再说|稍后再答|暂不作答|稍后完成|跳过|跳过课后作业)$/.test(caption(el)));
+                const answer = actions.filter(el => /^(待答题|前往作答|立即作答|去作答)$/.test(caption(el)));
+                if (answer.length === 1) later.push(...actions.filter(el => /^(关闭|取消)$/.test(caption(el))));
+                if (later.length > 1) return null;
+                if (later.length === 1) {
+                    return later[0].closest(':disabled,[aria-disabled=true],.disabled,[inert]') ? null : later[0];
+                }
+            }
+            if (box.matches('dialog,[role=dialog],[aria-modal=true]')) break;
+        }
+        return null;
+    }
+    function updateHomework(prompt, time) {
+        const manual = '请在原网页处理课后作业。';
+        if (time && time.now < time.end) deferred = false;
+        const allowed = prompt === '作业' && time && time.now >= time.end && autoDefer.checked &&
+            !document.hidden && !ratingBusy && !submitPending && !deferred;
+        const button = allowed && deferButton();
+        if (!button) {
+            pendingDefer = null;
+            return manual;
+        }
+        if (pendingDefer?.button !== button || pendingDefer.url !== location.href) {
+            pendingDefer = {button, url:location.href, at:performance.now()};
+        }
+        if (performance.now() - pendingDefer.at < 1800) return '即将选择稍后作答，可取消勾选。';
+        deferred = true;
+        pendingDefer = null;
+        button.click();
+        return '已请求稍后作答，等待弹窗关闭。';
     }
     // Limit rating actions to the visible end-of-course evaluation dialog.
     // Match the four distinct labeled rows and exactly five recognizable star controls per row.
@@ -912,7 +1036,15 @@
         const directRadio = group.map(k => [k,...k.querySelectorAll('[role=radio],input[type=radio]')].some(x => x.getAttribute('aria-checked') === 'true' || x.checked === true));
         if (directRadio.filter(Boolean).length === 1 && directRadio[score-1]) return true;
         const states = group.map(k => [k, ...k.querySelectorAll('*')].some(isSelected));
-        return states.every((v,i) => v === (i < score));
+        if (states.some(Boolean) || directRadio.some(Boolean)) {
+            return states.every((v,i) => v === (i < score));
+        }
+        // Some course dialogs paint stars with CSS backgrounds. Check the
+        // feedback in this one labelled row, never the public rating widget.
+        const row = group[0].closest('dl');
+        if (score !== 5 || !row || !group.every(el => el.closest('dl') === row)) return false;
+        const feedback = (row.innerText || '').replace(/\s/g, '').replace(/[★☆]/g, '');
+        return ratingNames.some(name => feedback === name + '非常满意');
     }
     fillRating.addEventListener('click', event => {
         if (!event.isTrusted) return;
@@ -949,16 +1081,19 @@
                 targetStar(current[i][scores[i]-1]).click();
                 await new Promise(resolve => setTimeout(resolve, 120));
             }
-            await new Promise(resolve => setTimeout(resolve, 200));
-            if (!valid()) return;
-            const verified = ratingRows(dialog.root);
-            if (!verified || document.hidden || promptText() !== '评价' || findRatingDialog()?.root !== dialog.root) {
-                ratingMessage.textContent = '评分控件发生变化，请在原网页核对并手动提交。';
-                return;
+            let confirmed = false;
+            for (let pass = 0; pass < 6; pass++) {
+                await new Promise(resolve => setTimeout(resolve, 200));
+                if (!valid()) return;
+                const verified = ratingRows(dialog.root);
+                if (!verified || document.hidden || promptText() !== '评价' || findRatingDialog()?.root !== dialog.root) {
+                    ratingMessage.textContent = '评分控件发生变化，请在原网页核对并手动提交。';
+                    return;
+                }
+                confirmed = verified.every((group,i) => scoreSelected(group,scores[i]));
+                if (confirmed) break;
             }
-            // The screenshot establishes tag structure, not the selected CSS class.
-            // Submit only if the original controls independently confirm all four scores.
-            if (!verified.every((g,i) => scoreSelected(g,scores[i]))) {
+            if (!confirmed) {
                 prepared = {root:dialog.root, scores:scores.slice(), url:location.href};
                 confirmRating.style.display = 'block';
                 ratingMessage.textContent = '已填写星级，但无法自动核实选中样式。请查看原网页四项星级，确认无误后点击上方核对提交按钮。';
@@ -1213,6 +1348,8 @@
         const finished = Boolean(time && time.now >= time.end);
         updateRating(prompt, finished);
         updateAdvance(time, rows, prompt);
+        retryMissingMenu(time, prompt);
+        const homeworkHint = updateHomework(prompt, time);
         locate.disabled = !rows.length || Boolean(prompt);
         go.textContent = '确认后进入首个待学课程';
         go.disabled = !finished || Boolean(prompt) || !rows.length;
@@ -1238,7 +1375,7 @@
         remaining.textContent = '剩余时长：' + format(left) +
             (left && !prompt && pace >= 0.25 && pace <= 5.5 ?
                 ' · 预计还需 ' + format(Math.ceil(left / pace)) : '');
-        note.textContent = prompt === '评价' ? '四项预选五颗星，可逐项修改。' : prompt === '作业' ? '请在原网页处理课后作业；按平台要求完成后再继续。' : finished ? '视频已到末尾，请核对平台的学习记录。' : '';
+        note.textContent = prompt === '评价' ? '四项预选五颗星，可逐项修改。' : prompt === '作业' ? homeworkHint : finished ? '视频已到末尾，请核对平台的学习记录。' : '';
         if (!finished) action.textContent = '';
     }
     setInterval(update, 1000);
